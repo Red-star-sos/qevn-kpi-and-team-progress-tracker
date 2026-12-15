@@ -1,0 +1,14 @@
+.env
+.env.*
+!.env.example
+.local/
+client_secret*.json
+*oauth*.json
+frontend/node_modules/
+frontend/.next/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.tsbuildinfo

@@ -1,0 +1,41 @@
+# Replace app.yourdomain.com with your actual domain.
+# Caddy auto-provisions TLS via Let's Encrypt.
+
+app.yourdomain.com {
+  # Disable buffering on SSE endpoint so events stream immediately
+  @sse path /api/realtime/*
+  handle @sse {
+    reverse_proxy api:8000 {
+      flush_interval -1
+      header_up X-Forwarded-Proto {scheme}
+    }
+  }
+
+  # Next.js frontend
+  @frontend not path /api/*
+  handle @frontend {
+    reverse_proxy web:3000
+  }
+
+  # Backend API (proxy through Next.js /api/backend/* or directly)
+  handle /api/* {
+    reverse_proxy api:8000 {
+      header_up X-Forwarded-Proto {scheme}
+      header_up X-Real-IP {remote_host}
+    }
+  }
+
+  # Security headers (supplement Next.js headers)
+  header {
+    Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
+    X-Content-Type-Options nosniff
+    X-Frame-Options DENY
+    Referrer-Policy strict-origin-when-cross-origin
+  }
+
+  encode gzip
+  log {
+    output file /var/log/caddy/access.log
+    format json
+  }
+}

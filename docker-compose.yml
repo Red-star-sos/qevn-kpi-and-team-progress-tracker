@@ -1,0 +1,123 @@
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_DB: qevn
+      POSTGRES_USER: qevn
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-qevn-local-only}
+    ports: ["5432:5432"]
+    volumes: ["pgdata:/var/lib/postgresql/data", "./db/schema.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro"]
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U qevn"], interval: 5s, timeout: 3s, retries: 20 }
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes: ["redisdata:/data"]
+  storage:
+    image: docker.io/pgsty/silo:RELEASE.2026-12-07T07-00-00Z
+    command: server /data --console-address :9001
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY:-qevn}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:-qevn-secret-local}
+    ports: ["9000:9000", "9001:9001"]
+    volumes: ["objectdata:/data"]
+  bucket-init:
+    image: docker.io/pgsty/silo:RELEASE.2026-12-07T07-00-00Z
+    depends_on: [storage]
+    entrypoint: ["/bin/sh","-c","until mcli alias set local http://storage:9000 $${MINIO_ROOT_USER} $${MINIO_ROOT_PASSWORD}; do sleep 1; done; mcli mb --ignore-existing local/qevn"]
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY:-qevn}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:-qevn-secret-local}
+  migrate:
+    build: ./backend
+    command: ["python", "-m", "app.migrate"]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://qevn:${POSTGRES_PASSWORD:-qevn-local-only}@db:5432/qevn
+      MIGRATIONS_DIR: /db/migrations
+    volumes:
+      - ./db:/db:ro
+    depends_on: { db: { condition: service_healthy } }
+  api:
+    build: ./backend
+    environment:
+      DATABASE_URL: postgresql+asyncpg://qevn:${POSTGRES_PASSWORD:-qevn-local-only}@db:5432/qevn
+      REDIS_URL: redis://redis:6379/0
+      JWT_PUBLIC_KEY: ${JWT_PUBLIC_KEY:?Set JWT_PUBLIC_KEY}
+      JWT_ISSUER: ${JWT_ISSUER:-qevn-idp}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:-qevn}
+      JWT_JWKS_URL: ${JWT_JWKS_URL:-http://web:3000/api/auth/jwks}
+      S3_ENDPOINT_URL: http://storage:9000
+      S3_PUBLIC_ENDPOINT_URL: ${S3_PUBLIC_ENDPOINT_URL:-http://localhost:9000}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-qevn}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-qevn-secret-local}
+      S3_BUCKET: qevn
+      QEVN_ENV: ${QEVN_ENV:-local}
+      QEVN_LOCAL_DEV_AUTH: ${QEVN_LOCAL_DEV_AUTH:-true}
+      LOCAL_JWT_PRIVATE_KEY_PATH: /run/secrets/dev-jwt-private.pem
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
+      GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+      TOKEN_ENCRYPTION_KEY: ${TOKEN_ENCRYPTION_KEY:-}
+      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
+      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
+      MAIL_PROVIDER: ${MAIL_PROVIDER:-log}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      RESEND_FROM: ${RESEND_FROM:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      MAIL_FROM: ${MAIL_FROM:-QEVN <onboarding@resend.dev>}
+      SENTRY_DSN: ${SENTRY_DSN:-}
+      MIGRATIONS_DIR: /db/migrations
+      APP_BASE_URL: ${APP_BASE_URL:-http://localhost:3000}
+    volumes:
+      - ./.local/dev-jwt-private.pem:/run/secrets/dev-jwt-private.pem:ro
+      - ./db:/db:ro
+    ports: ["8000:8000"]
+    depends_on:
+      db: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
+      bucket-init: { condition: service_completed_successfully }
+  worker:
+    build: ./backend
+    command: ["python","worker.py"]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://qevn:${POSTGRES_PASSWORD:-qevn-local-only}@db:5432/qevn
+      REDIS_URL: redis://redis:6379/0
+      S3_ENDPOINT_URL: http://storage:9000
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-qevn}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-qevn-secret-local}
+      S3_BUCKET: qevn
+    depends_on: { db: { condition: service_healthy }, bucket-init: { condition: service_completed_successfully } }
+  web:
+    build: ./frontend
+    environment:
+      QEVN_API_URL: http://api:8000
+      DATABASE_URL: postgresql://qevn:${POSTGRES_PASSWORD:-qevn-local-only}@db:5432/qevn
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:-}
+      BETTER_AUTH_URL: ${BETTER_AUTH_URL:-http://localhost:3000}
+      NEXT_PUBLIC_APP_URL: ${NEXT_PUBLIC_APP_URL:-http://localhost:3000}
+      JWT_ISSUER: ${JWT_ISSUER:-qevn-idp}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:-qevn}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
+      GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      RESEND_FROM: ${RESEND_FROM:-}
+      MAIL_FROM: ${MAIL_FROM:-QEVN <onboarding@resend.dev>}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      QEVN_ENV: ${QEVN_ENV:-local}
+    ports: ["3000:3000"]
+    depends_on:
+      api: { condition: service_started }
+      db: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
+volumes:
+  pgdata:
+  redisdata:
+  objectdata:

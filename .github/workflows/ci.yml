@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["main", "develop"]
+
+jobs:
+  backend:
+    name: Backend tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: qevn_test
+          POSTGRES_USER: qevn
+          POSTGRES_PASSWORD: qevn-ci
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install backend dependencies
+        run: pip install -r backend/requirements.txt
+
+      - name: Lint (ruff)
+        run: |
+          pip install ruff
+          ruff check backend/app backend/tests --select E,F,W,I
+
+      - name: Run migrations
+        env:
+          DATABASE_URL: postgresql+asyncpg://qevn:qevn-ci@localhost:5432/qevn_test
+          MIGRATIONS_DIR: db/migrations
+        run: python -m app.migrate
+        working-directory: backend
+
+      - name: Run pytest
+        env:
+          DATABASE_URL: postgresql+asyncpg://qevn:qevn-ci@localhost:5432/qevn_test
+          REDIS_URL: redis://localhost:6379/0
+          QEVN_ENV: local
+          RATE_LIMIT_DISABLED: "1"
+          MAIL_PROVIDER: log
+          APP_BASE_URL: http://localhost:3000
+        run: python -m pytest -v --tb=short
+        working-directory: backend
+
+  frontend:
+    name: Frontend build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm ci
+        working-directory: frontend
+
+      - name: Type check
+        run: npx tsc --noEmit
+        working-directory: frontend
+
+      - name: Build
+        run: npm run build
+        working-directory: frontend
+        env:
+          QEVN_API_URL: http://localhost:8000
+          NEXT_PUBLIC_APP_ENV: production
+
+  docker:
+    name: Docker build check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build backend image
+        run: docker build ./backend -t qevn-api:ci
+      - name: Build frontend image
+        run: docker build ./frontend -t qevn-web:ci

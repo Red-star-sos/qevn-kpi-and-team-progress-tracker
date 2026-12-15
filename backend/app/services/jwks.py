@@ -1,0 +1,100 @@
+"""RS256 key handling: multi-key verification (rotation overlap), external IdP JWKS, and a published JWKS for our own signer."""
+from __future__ import annotations
+
+import base64
+import hashlib
+import os
+import re
+from functools import lru_cache
+from typing import Any
+
+import jwt
+from cryptography.hazmat.primitives import serialization
+
+_PEM_RE = re.compile(r"-----BEGIN [A-Z ]*PUBLIC KEY-----.*?-----END [A-Z ]*PUBLIC KEY-----", re.S)
+
+
+def _b64u(n: int) -> str:
+    raw = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+def split_pems(blob: str) -> list[str]:
+    return _PEM_RE.findall((blob or "").replace("\\n", "\n"))
+
+
+@lru_cache(maxsize=32)
+def _public_from_pem(pem: str):
+    return serialization.load_pem_public_key(pem.encode())
+
+
+def kid_for_public_pem(pem: str) -> str:
+    pub = _public_from_pem(pem).public_numbers()
+    return hashlib.sha256(f"{pub.e}:{pub.n}".encode()).hexdigest()[:16]
+
+
+def public_pem_from_private(private_pem: str) -> str:
+    key = serialization.load_pem_private_key(private_pem.encode(), password=None)
+    return key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo).decode()
+
+
+def signing_private_key() -> str | None:
+    """Production signer secret. `JWT_PRIVATE_KEY` (preferred) or the legacy `JWT_SIGNING_PRIVATE_KEY`; never read from a mounted dev key in production."""
+    for var in ("JWT_PRIVATE_KEY", "JWT_SIGNING_PRIVATE_KEY"):
+        v = os.getenv(var, "").strip()
+        if v:
+            return v.replace("\\n", "\n")
+    return None
+
+
+def configured_public_pems() -> list[str]:
+    """Every public key we will accept: current JWT_PUBLIC_KEY (may hold several PEMs), keys derived from our signer, and
+    JWT_PREVIOUS_PUBLIC_KEYS kept during a rotation window."""
+    pems: list[str] = []
+    pems += split_pems(os.getenv("JWT_PUBLIC_KEY", ""))
+    priv = signing_private_key()
+    if priv:
+        try:
+            pems.append(public_pem_from_private(priv))
+        except Exception:
+            pass
+    pems += split_pems(os.getenv("JWT_PREVIOUS_PUBLIC_KEYS", ""))
+    seen, out = set(), []
+    for p in pems:
+        k = p.strip()
+        if k not in seen:
+            seen.add(k)
+            out.append(k)
+    return out
+
+
+def published_jwks() -> dict[str, Any]:
+    keys = []
+    for pem in configured_public_pems():
+        pub = _public_from_pem(pem).public_numbers()
+        keys.append({"kty": "RSA", "use": "sig", "alg": "RS256", "kid": kid_for_public_pem(pem), "n": _b64u(pub.n), "e": _b64u(pub.e)})
+    return {"keys": keys}
+
+
+_jwk_clients: dict[str, jwt.PyJWKClient] = {}
+
+
+def verification_keys(token: str) -> list[Any]:
+    """Return candidate verification keys for `token`: Better Auth / external JWKS key first, plus configured PEMs."""
+    keys: list[Any] = []
+    url = os.getenv("JWT_JWKS_URL", "").strip()
+    if url:
+        try:
+            client = _jwk_clients.setdefault(url, jwt.PyJWKClient(url, cache_keys=True, lifespan=300))
+            keys.append(client.get_signing_key_from_jwt(token).key)
+        except Exception:
+            pass        # Fall back cleanly to configured local/static PEMs when kid belongs to QEVN signer
+    pems = configured_public_pems()
+    try:
+        kid = jwt.get_unverified_header(token).get("kid")
+    except jwt.PyJWTError:
+        kid = None
+    ordered = sorted(pems, key=lambda p: 0 if kid and kid_for_public_pem(p) == kid else 1)
+    for p in ordered:
+        keys.append(_public_from_pem(p))
+    return keys

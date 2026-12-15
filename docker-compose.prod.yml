@@ -1,0 +1,49 @@
+# Production docker-compose override.
+# Usage: docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+#
+# Key differences from dev:
+#  - DB and MinIO ports NOT exposed externally.
+#  - HTTPS/TLS handled by Caddy reverse proxy.
+#  - SSE buffering disabled on /api/realtime.
+#  - JWT signing uses JWT_PRIVATE_KEY secret (not a mounted PEM file).
+#  - QEVN_ENV=production enforces all security checks.
+
+services:
+  db:
+    ports: []  # Remove the exposed 5432 port
+
+  storage:
+    ports: []  # Remove exposed MinIO ports
+
+  api:
+    environment:
+      QEVN_ENV: production
+      QEVN_LOCAL_DEV_AUTH: "false"
+      JWT_PRIVATE_KEY: ${JWT_PRIVATE_KEY:?Set JWT_PRIVATE_KEY}
+      CORS_ORIGINS: ${CORS_ORIGINS:?Set CORS_ORIGINS}
+    volumes: []  # Remove the dev PEM mount
+
+  worker:
+    environment:
+      QEVN_ENV: production
+
+  web:
+    environment:
+      QEVN_API_URL: http://api:8000
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"  # HTTP/3
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on: [api, web]
+
+volumes:
+  caddy_data:
+  caddy_config:
