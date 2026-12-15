@@ -18,7 +18,10 @@ def is_local() -> bool:
 
 def app_base_url() -> str:
     """Public web origin used in emails / OAuth redirects (no trailing slash)."""
-    return os.getenv("APP_BASE_URL", "http://localhost:3000").strip().rstrip("/")
+    return (
+        os.getenv("QEVN_FRONTEND_URL", "").strip()
+        or os.getenv("APP_BASE_URL", "http://localhost:3000").strip()
+    ).rstrip("/")
 
 
 def cors_origins() -> list[str]:

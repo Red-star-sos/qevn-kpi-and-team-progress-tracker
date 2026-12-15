@@ -51,6 +51,7 @@ services:
       S3_SECRET_KEY: ${S3_SECRET_KEY:-qevn-secret-local}
       S3_BUCKET: qevn
       QEVN_ENV: ${QEVN_ENV:-local}
+      QEVN_FRONTEND_URL: ${QEVN_FRONTEND_URL:-http://localhost:3000}
       QEVN_LOCAL_DEV_AUTH: ${QEVN_LOCAL_DEV_AUTH:-true}
       LOCAL_JWT_PRIVATE_KEY_PATH: /run/secrets/dev-jwt-private.pem
       GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}

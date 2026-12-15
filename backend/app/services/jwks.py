@@ -11,6 +11,7 @@ from urllib.parse import urljoin
 
 import jwt
 from cryptography.hazmat.primitives import serialization
+from app.config import is_local
 
 _PEM_RE = re.compile(r"-----BEGIN [A-Z ]*PUBLIC KEY-----.*?-----END [A-Z ]*PUBLIC KEY-----", re.S)
 
@@ -81,10 +82,13 @@ _jwk_clients: dict[str, jwt.PyJWKClient] = {}
 
 
 def jwks_url() -> str:
+    configured_url = os.getenv("JWT_JWKS_URL", "").strip()
     frontend_url = os.getenv("QEVN_FRONTEND_URL", "").strip()
+    if is_local() and configured_url:
+        return configured_url
     if frontend_url:
         return urljoin(f"{frontend_url.rstrip('/')}/", "api/auth/jwks")
-    return os.getenv("JWT_JWKS_URL", "").strip()
+    return configured_url
 
 
 def verification_keys(token: str) -> list[Any]:
