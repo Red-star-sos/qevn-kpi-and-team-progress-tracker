@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { backendUrl } from '../../../lib/backend-url';
 import { resolveServerBearerToken } from '../../../lib/server-token';
 
 async function forward(request: NextRequest, context: { params: Promise<{ path: string[] }> }) {
@@ -7,8 +8,8 @@ async function forward(request: NextRequest, context: { params: Promise<{ path: 
     return NextResponse.json({ detail: 'Authentication required' }, { status: 401 });
   }
   const { path } = await context.params;
-  const base = process.env.QEVN_API_URL || 'http://localhost:8000';
-  const url = `${base}/${path.map(encodeURIComponent).join('/')}${request.nextUrl.search}`;
+  const url = backendUrl(path.map(encodeURIComponent).join('/'));
+  url.search = request.nextUrl.search;
   const headers = new Headers();
   headers.set('Authorization', `Bearer ${token}`);
   for (const key of ['Content-Type', 'Idempotency-Key', 'X-Device-Id']) {

@@ -1,13 +1,10 @@
 import crypto from 'node:crypto';
 import { cookies } from 'next/headers';
 import { NextRequest, NextResponse } from 'next/server';
+import { backendUrl } from '../../../../lib/backend-url';
 
 const SESSION_COOKIE = 'qevn_session';
 const STATE_COOKIE = 'qevn_github_state';
-
-function apiOrigin() {
-  return process.env.QEVN_API_URL || 'http://localhost:8000';
-}
 
 function publicOrigin(request: NextRequest) {
   const fwdHost = request.headers.get('x-forwarded-host');
@@ -33,7 +30,7 @@ export async function GET(request: NextRequest) {
     if (!token) {
       return NextResponse.redirect(`${origin}/login?error=Sign+in+first+to+connect+GitHub`);
     }
-    const backendRes = await fetch(`${apiOrigin()}/github/oauth/start`, {
+    const backendRes = await fetch(backendUrl('github/oauth/start'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
       body: JSON.stringify({ scope_kind: 'user' }),
@@ -61,7 +58,7 @@ export async function GET(request: NextRequest) {
     return response;
   }
 
-  const cfgRes = await fetch(`${apiOrigin()}/auth/oauth/config`, { cache: 'no-store' }).catch(() => null);
+  const cfgRes = await fetch(backendUrl('auth/oauth/config'), { cache: 'no-store' }).catch(() => null);
   const cfg = cfgRes && cfgRes.ok ? await cfgRes.json() : null;
   if (!cfg?.github_oauth_enabled || !cfg?.github_client_id) {
     return NextResponse.redirect(`${origin}/login?github_otp=1`);

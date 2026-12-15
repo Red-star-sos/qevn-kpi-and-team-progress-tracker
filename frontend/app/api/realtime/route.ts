@@ -1,4 +1,5 @@
 import { NextRequest } from 'next/server';
+import { backendUrl } from '../../lib/backend-url';
 import { resolveServerBearerToken } from '../../lib/server-token';
 
 export const dynamic = 'force-dynamic';
@@ -8,9 +9,8 @@ export async function GET(request: NextRequest) {
   if (!token) {
     return new Response('Authentication required', { status: 401 });
   }
-  const base = process.env.QEVN_API_URL || 'http://localhost:8000';
   try {
-    const upstream = await fetch(`${base}/realtime/stream`, {
+    const upstream = await fetch(backendUrl('realtime/stream'), {
       headers: {
         Authorization: `Bearer ${token}`,
         Accept: 'text/event-stream',

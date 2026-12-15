@@ -78,3 +78,18 @@ Run the backend test suite, then type-check and build the frontend:
 .\scripts\test-backend.ps1 -v
 cd frontend && npx tsc --noEmit && npm run build
 ```
+
+## Vercel services
+
+The root `vercel.json` defines two services:
+
+- `frontend` (Next.js) is public on all paths. This keeps Better Auth routes such as `/api/auth/*` on Next.js.
+- `backend` (FastAPI) is internal. The frontend calls it through the `QEVN_API_URL` service binding; the backend retrieves Better Auth's JWKS through the `QEVN_FRONTEND_URL` binding. Do not set these binding variables manually.
+
+Configure the required application environment variables in Vercel Project Settings. For Google sign-in, set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` there as encrypted variables, and set `BETTER_AUTH_URL` and `NEXT_PUBLIC_APP_URL` to `https://qevn-team.vercel.app`. In Google Cloud Console, authorize that origin and add this redirect URI:
+
+```text
+https://qevn-team.vercel.app/api/auth/callback/google
+```
+
+Do not upload or commit the downloaded Google `client_secret*.json`. Vercel does not deploy the Compose PostgreSQL, Redis, or S3-compatible storage, so configure hosted equivalents separately. The continuous `backend/worker.py` process also needs a separate worker/daemon deployment.

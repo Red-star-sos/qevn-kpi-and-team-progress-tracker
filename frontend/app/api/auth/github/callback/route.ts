@@ -1,13 +1,10 @@
 import { cookies } from 'next/headers';
 import { NextRequest, NextResponse } from 'next/server';
+import { backendUrl } from '../../../../lib/backend-url';
 
 const SESSION_COOKIE = 'qevn_session';
 const LAST_HINT_COOKIE = 'qevn_last_hint';
 const STATE_COOKIE = 'qevn_github_state';
-
-function apiOrigin() {
-  return process.env.QEVN_API_URL || 'http://localhost:8000';
-}
 
 function publicOrigin(request: NextRequest) {
   const fwdHost = request.headers.get('x-forwarded-host');
@@ -58,7 +55,7 @@ export async function GET(request: NextRequest) {
 
   if (intent === 'connect') {
     const token = jar.get(SESSION_COOKIE)?.value || '';
-    const backendRes = await fetch(`${apiOrigin()}/github/oauth/callback`, {
+    const backendRes = await fetch(backendUrl('github/oauth/callback'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
       body: JSON.stringify({ code, state }),
@@ -73,7 +70,7 @@ export async function GET(request: NextRequest) {
   }
 
   const redirectUri = `${origin}/api/auth/github/callback`;
-  const exchangeRes = await fetch(`${apiOrigin()}/auth/github/exchange`, {
+  const exchangeRes = await fetch(backendUrl('auth/github/exchange'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ code, redirect_uri: redirectUri, remember_me: Boolean(parsedState.remember) }),

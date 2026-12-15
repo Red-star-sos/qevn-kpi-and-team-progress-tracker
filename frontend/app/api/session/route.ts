@@ -1,14 +1,11 @@
 import { cookies } from 'next/headers';
 import { NextRequest, NextResponse } from 'next/server';
+import { backendUrl } from '../../lib/backend-url';
 import { getAuth } from '../../lib/auth';
 import { hasActiveServerSession } from '../../lib/server-token';
 
 const COOKIE_NAME = 'qevn_session';
 const LAST_HINT_COOKIE = 'qevn_last_hint';
-
-function apiOrigin() {
-  return process.env.QEVN_API_URL || 'http://localhost:8000';
-}
 
 function isHttpsRequest(request: NextRequest) {
   const proto = request.headers.get('x-forwarded-proto');
@@ -52,8 +49,8 @@ export async function GET(request: NextRequest) {
 
   try {
     const [res, orgRes] = await Promise.all([
-      fetch(`${apiOrigin()}/auth/local-config`, { cache: 'no-store' }),
-      fetch(`${apiOrigin()}/auth/organizations`, { cache: 'no-store' }).catch(() => null),
+      fetch(backendUrl('/auth/local-config'), { cache: 'no-store' }),
+      fetch(backendUrl('/auth/organizations'), { cache: 'no-store' }).catch(() => null),
     ]);
     if (res.ok) {
       const cfg = await res.json();
@@ -89,8 +86,8 @@ export async function GET(request: NextRequest) {
   });
 }
 
-async function exchangeAuthRoute(origin: string, endpoint: string, payload: Record<string, any>) {
-  const res = await fetch(`${origin}${endpoint}`, {
+async function exchangeAuthRoute(endpoint: string, payload: Record<string, any>) {
+  const res = await fetch(backendUrl(endpoint), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -110,7 +107,6 @@ async function exchangeAuthRoute(origin: string, endpoint: string, payload: Reco
 
 export async function POST(request: NextRequest) {
   const body = await request.json().catch(() => null);
-  const origin = apiOrigin();
   const secure = isHttpsRequest(request);
   const deviceId =
     (typeof body?.device_id === 'string' && body.device_id.trim()) ||
@@ -123,7 +119,7 @@ export async function POST(request: NextRequest) {
 
   try {
     if (!token && body?.mode === 'signup') {
-      const out = await exchangeAuthRoute(origin, '/auth/signup', {
+      const out = await exchangeAuthRoute('/auth/signup', {
         name: body.name,
         email: body.email,
         password: body.password,
@@ -140,7 +136,7 @@ export async function POST(request: NextRequest) {
       maxAge = out.maxAge;
       userMeta = out.user;
     } else if (!token && body?.mode === 'login') {
-      const out = await exchangeAuthRoute(origin, '/auth/login', {
+      const out = await exchangeAuthRoute('/auth/login', {
         email: body.email,
         password: body.password,
         org_id: body.org_id || null,
@@ -152,7 +148,7 @@ export async function POST(request: NextRequest) {
       maxAge = out.maxAge;
       userMeta = out.user;
     } else if (!token && body?.mode === 'google') {
-      const out = await exchangeAuthRoute(origin, '/auth/google', {
+      const out = await exchangeAuthRoute('/auth/google', {
         credential: body.credential || null,
         dev_google: Boolean(body.dev_google),
         email: body.email || null,
@@ -166,7 +162,7 @@ export async function POST(request: NextRequest) {
       maxAge = out.maxAge;
       userMeta = out.user;
     } else if (!token && body?.mode === 'otp_verify') {
-      const out = await exchangeAuthRoute(origin, '/auth/otp/verify', {
+      const out = await exchangeAuthRoute('/auth/otp/verify', {
         email: body.email,
         purpose: body.purpose || 'github_signup',
         code: body.code,
@@ -178,7 +174,7 @@ export async function POST(request: NextRequest) {
       maxAge = out.maxAge;
       userMeta = out.user;
     } else if (!token && (body?.mode === 'local' || body?.local_user_id || body?.email)) {
-      const out = await exchangeAuthRoute(origin, '/auth/local-login', {
+      const out = await exchangeAuthRoute('/auth/local-login', {
         user_id: body?.local_user_id || null,
         email: body?.email || null,
         device_id: deviceId,
@@ -205,7 +201,7 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const verified = await fetch(`${origin}/me`, {
+    const verified = await fetch(backendUrl('/me'), {
       headers: { Authorization: `Bearer ${token}`, 'X-Device-Id': deviceId },
       cache: 'no-store',
     });

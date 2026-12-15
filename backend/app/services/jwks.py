@@ -7,6 +7,7 @@ import os
 import re
 from functools import lru_cache
 from typing import Any
+from urllib.parse import urljoin
 
 import jwt
 from cryptography.hazmat.primitives import serialization
@@ -79,10 +80,17 @@ def published_jwks() -> dict[str, Any]:
 _jwk_clients: dict[str, jwt.PyJWKClient] = {}
 
 
+def jwks_url() -> str:
+    frontend_url = os.getenv("QEVN_FRONTEND_URL", "").strip()
+    if frontend_url:
+        return urljoin(f"{frontend_url.rstrip('/')}/", "api/auth/jwks")
+    return os.getenv("JWT_JWKS_URL", "").strip()
+
+
 def verification_keys(token: str) -> list[Any]:
     """Return candidate verification keys for `token`: Better Auth / external JWKS key first, plus configured PEMs."""
     keys: list[Any] = []
-    url = os.getenv("JWT_JWKS_URL", "").strip()
+    url = jwks_url()
     if url:
         try:
             client = _jwk_clients.setdefault(url, jwt.PyJWKClient(url, cache_keys=True, lifespan=300))
