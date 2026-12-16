@@ -51,7 +51,7 @@ export default function OnboardingPage() {
           return;
         }
         if (d?.user?.name && d.user.name !== d.user.email) setName(d.user.name);
-        if (d?.user?.role_title && d.user.role_title !== 'Team Member') setRoleTitle(d.user.role_title);
+        if (d?.user?.role_title) setRoleTitle(d.user.role_title);
         if (d?.user?.bio) setBio(d.user.bio);
         if (Array.isArray(d?.user?.skills) && d.user.skills.length) setSkills(d.user.skills);
         if (d?.user?.timezone) setTimezone(d.user.timezone);
@@ -61,7 +61,14 @@ export default function OnboardingPage() {
           setGhDone(true);
         }
       })
-      .catch(() => {});
+      .catch((e: any) => {
+        const msg = e?.message || '';
+        if (msg.toLowerCase().includes('authentication') || msg.toLowerCase().includes('401') || msg.toLowerCase().includes('session')) {
+          router.replace('/login?next=/onboarding');
+        } else if (msg) {
+          setError(msg);
+        }
+      });
   }, [router]);
 
   function toggleTheme() {
@@ -116,6 +123,15 @@ export default function OnboardingPage() {
     setGhSaving(true);
     setError('');
     try {
+      if (name.trim() || roleTitle.trim()) {
+        await apiFetch('/me/profile', {
+          method: 'PATCH',
+          body: {
+            name: name.trim() || undefined,
+            role_title: roleTitle.trim() || 'Team Member',
+          },
+        });
+      }
       if (ghUser.trim()) {
         await apiFetch('/me/github', { method: 'PATCH', body: { github_username: ghUser.trim() } });
         setGhDone(true);
@@ -133,6 +149,16 @@ export default function OnboardingPage() {
     setSaving(true);
     setError('');
     try {
+      if (name.trim() || roleTitle.trim()) {
+        await apiFetch('/me/profile', {
+          method: 'PATCH',
+          body: {
+            name: name.trim() || undefined,
+            role_title: roleTitle.trim() || 'Team Member',
+            timezone,
+          },
+        });
+      }
       await apiFetch('/me/complete-profile', { method: 'POST', body: {} });
       router.replace('/my-dashboard');
     } catch (e: any) {

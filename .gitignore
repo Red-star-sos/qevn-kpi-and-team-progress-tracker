@@ -2,6 +2,8 @@
 .env.*
 !.env.example
 .local/
+.vercel/
+**/.vercel/
 client_secret*.json
 *oauth*.json
 frontend/node_modules/

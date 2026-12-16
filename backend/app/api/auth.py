@@ -386,8 +386,21 @@ async def signup(b: SignupBody, s: AsyncSession = Depends(get_session)):
 
     async with s.begin():
         is_new_org = b.workspace_mode == "create"
+        invite = None
+        if not is_new_org and is_production():
+            if b.org_id:
+                raise HTTPException(403, "Joining an existing workspace requires an invitation. Ask a workspace admin to invite you, or create your own workspace.")
+            invite = (
+                await s.execute(
+                    text("SELECT * FROM org_invites WHERE lower(email)=:e AND status='pending' AND expires_at>now() ORDER BY created_at LIMIT 1"),
+                    {"e": email_norm},
+                )
+            ).mappings().first()
+            if not invite:
+                is_new_org = True
+
         if is_new_org:
-            org_name = (b.org_name or "").strip()
+            org_name = (b.org_name or f"{b.name.strip()}'s Workspace").strip()[:140]
             if len(org_name) < 2:
                 raise HTTPException(422, "Workspace organization name must be at least 2 characters.")
             org_row = (
@@ -397,9 +410,11 @@ async def signup(b: SignupBody, s: AsyncSession = Depends(get_session)):
                 )
             ).mappings().one()
             org_id = str(org_row["id"])
+        elif invite:
+            org_id = str(invite["org_id"])
+            org_row = {"id": org_id, "name": (await s.execute(text("SELECT name FROM organizations WHERE id=:o"), {"o": org_id})).scalar() or "Workspace"}
+            await billing_svc.enforce_seats(s, org_id, 1)
         else:
-            if is_production():
-                raise HTTPException(403, "Joining an existing workspace requires an invitation. Ask a workspace admin to invite you, or create your own workspace.")
             org_row = await _pick_default_org(s, b.org_id)
             org_id = str(org_row["id"])
             await billing_svc.enforce_seats(s, org_id, 1)
@@ -414,7 +429,7 @@ async def signup(b: SignupBody, s: AsyncSession = Depends(get_session)):
             raise HTTPException(409, "An account with this email already exists in this workspace. Sign in instead.")
 
         emp_role_id, admin_role_id = await _ensure_default_org_roles(s, org_id, is_new_org=is_new_org)
-        assigned_role_id = admin_role_id if is_new_org else emp_role_id
+        assigned_role_id = (str(invite["role_id"]) if invite and invite["role_id"] else None) or (admin_role_id if is_new_org else emp_role_id)
         if is_new_org:
             await billing_svc.ensure_subscription(s, org_id)
 
