@@ -55,19 +55,25 @@ app = FastAPI(title="QEVN KPI & KRA Platform", lifespan=lifespan,
 
 @app.exception_handler(SQLAlchemyError)
 async def sqlalchemy_exception_handler(_request: Request, exc: SQLAlchemyError):
+    import logging
     msg = str(getattr(exc, "orig", exc) or "")
+    logging.getLogger("qevn.db").error("sqlalchemy_error type=%s detail=%s", type(getattr(exc, "orig", exc)).__name__, msg[:300])
     low = msg.lower()
     if "does not exist" in low and ("relation" in low or "column" in low):
         detail = "Database schema is missing or migrations have not completed. Verify backend migrations and DATABASE_URL."
     elif "password authentication" in low or "no pg_hba.conf" in low or "ssl" in low:
         detail = "Database rejected credentials or SSL mode. Verify DATABASE_URL in your environment variables."
+    elif "max clients" in low or "too many connections" in low:
+        detail = "Database connection pool is momentarily busy. Please retry in a few seconds."
     else:
         detail = "Database query error on backend service. Verify DATABASE_URL, SSL settings, and migrations."
     return JSONResponse(status_code=503, content={"detail": detail})
 
 
 @app.exception_handler(OSError)
-async def os_network_exception_handler(_request: Request, _exc: OSError):
+async def os_network_exception_handler(_request: Request, exc: OSError):
+    import logging
+    logging.getLogger("qevn.db").error("os_network_error type=%s detail=%s", type(exc).__name__, str(exc)[:240])
     if os.getenv("VERCEL") and not configured_database_url():
         return JSONResponse(status_code=503, content={"detail": "Backend DATABASE_URL environment variable is not configured."})
     return JSONResponse(status_code=503, content={"detail": "Backend could not reach PostgreSQL or an upstream dependency. Verify DATABASE_URL and network access."})

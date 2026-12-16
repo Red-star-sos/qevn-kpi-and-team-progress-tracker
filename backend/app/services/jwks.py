@@ -106,8 +106,22 @@ def jwks_url() -> str:
 
 
 def verification_keys(token: str) -> list[Any]:
-    """Return candidate verification keys for `token`: Better Auth / external JWKS key first, plus configured PEMs."""
+    """Return candidate verification keys for `token`: fast local/static PEM match first, then external JWKS."""
     keys: list[Any] = []
+    pems = configured_public_pems()
+    try:
+        kid = jwt.get_unverified_header(token).get("kid")
+    except jwt.PyJWTError:
+        kid = None
+
+    exact_pem_match = bool(kid and any(kid_for_public_pem(p) == kid for p in pems))
+    ordered = sorted(pems, key=lambda p: 0 if kid and kid_for_public_pem(p) == kid else 1)
+
+    if exact_pem_match:
+        for p in ordered:
+            keys.append(_public_from_pem(p))
+        return keys
+
     url = jwks_url()
     if url:
         try:
@@ -115,12 +129,6 @@ def verification_keys(token: str) -> list[Any]:
             keys.append(client.get_signing_key_from_jwt(token).key)
         except Exception:
             pass        # Fall back cleanly to configured local/static PEMs when kid belongs to QEVN signer
-    pems = configured_public_pems()
-    try:
-        kid = jwt.get_unverified_header(token).get("kid")
-    except jwt.PyJWTError:
-        kid = None
-    ordered = sorted(pems, key=lambda p: 0 if kid and kid_for_public_pem(p) == kid else 1)
     for p in ordered:
         keys.append(_public_from_pem(p))
     return keys

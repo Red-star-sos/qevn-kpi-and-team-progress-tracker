@@ -45,7 +45,12 @@ function getPool(): Pool {
       throw new Error('DATABASE_URL must be configured for Better Auth PostgreSQL persistence.');
     }
     const pgCfg = normalizePgConfig(rawUrl);
-    globalThis.__qevnAuthPool = new Pool(pgCfg);
+    globalThis.__qevnAuthPool = new Pool({
+      ...pgCfg,
+      max: 3,
+      idleTimeoutMillis: 10000,
+      connectionTimeoutMillis: 10000,
+    });
   }
   return globalThis.__qevnAuthPool;
 }
