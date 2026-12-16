@@ -157,7 +157,7 @@ export async function POST(request: NextRequest) {
       userMeta = out.user;
     } else if (!token && body?.mode === 'login') {
       const out = await exchangeAuthRoute('/auth/login', {
-        email: body.email,
+        email: typeof body.email === 'string' && body.email.trim() ? body.email.trim() : null,
         password: body.password,
         org_id: body.org_id || null,
         device_id: deviceId,

@@ -138,7 +138,7 @@ class SignupBody(BaseModel):
 
 
 class PasswordLoginBody(BaseModel):
-    email: str = Field(min_length=5, max_length=200)
+    email: str | None = Field(None, max_length=200)
     password: str = Field(min_length=1, max_length=128)
     org_id: str | None = None
     device_id: str | None = None
@@ -496,21 +496,43 @@ async def signup(b: SignupBody, s: AsyncSession = Depends(get_session)):
 
 @router.post("/login")
 async def password_login(b: PasswordLoginBody, s: AsyncSession = Depends(get_session)):
-    """Authenticate an active PostgreSQL user via email and scrypt-verified password."""
-    email_norm = b.email.strip().lower()
+    """Authenticate an active PostgreSQL user via email and scrypt-verified password.
+
+    In explicit local dev mode (`local_dev_auth_enabled()`), omitting `email` allows signing in with
+    a seeded test password (e.g. `001` for admin, `002` for intern/developer).
+    """
+    email_norm = (b.email or "").strip().lower()
+    if not email_norm and not local_dev_auth_enabled():
+        raise HTTPException(422, "Enter your work email address.")
+
     async with s.begin():
-        rows = (
-            await s.execute(
-                text("""
-                    SELECT id, org_id, auth_subject, email, name, status, password_hash, auth_provider
-                    FROM users
-                    WHERE lower(email) = :e
-                      AND (CAST(:o AS uuid) IS NULL OR org_id = CAST(:o AS uuid))
-                    ORDER BY created_at ASC
-                """),
-                {"e": email_norm, "o": b.org_id},
-            )
-        ).mappings().all()
+        if email_norm:
+            rows = (
+                await s.execute(
+                    text("""
+                        SELECT id, org_id, auth_subject, email, name, status, password_hash, auth_provider
+                        FROM users
+                        WHERE lower(email) = :e
+                          AND (CAST(:o AS uuid) IS NULL OR org_id = CAST(:o AS uuid))
+                        ORDER BY created_at ASC
+                    """),
+                    {"e": email_norm, "o": b.org_id},
+                )
+            ).mappings().all()
+        else:
+            rows = (
+                await s.execute(
+                    text("""
+                        SELECT id, org_id, auth_subject, email, name, status, password_hash, auth_provider
+                        FROM users
+                        WHERE status = 'active'
+                          AND password_hash IS NOT NULL
+                          AND (CAST(:o AS uuid) IS NULL OR org_id = CAST(:o AS uuid))
+                        ORDER BY (email = 'admin@qevn.local') DESC, (email = 'neha.intern@qevn.local') DESC, created_at ASC
+                    """),
+                    {"o": b.org_id},
+                )
+            ).mappings().all()
 
         if not rows:
             raise HTTPException(401, "Invalid email or password.")

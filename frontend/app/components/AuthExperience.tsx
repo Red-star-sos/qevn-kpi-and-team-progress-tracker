@@ -93,7 +93,7 @@ export default function AuthExperience({ initialTab = 'login', session: propSess
     },
   );
   const [authTab, setAuthTab] = useState<'login' | 'signup'>(initialTab);
-  const [emailMethod, setEmailMethod] = useState<'otp' | 'password'>('otp');
+  const [emailMethod, setEmailMethod] = useState<'otp' | 'password'>('password');
   const [err, setErr] = useState(initialError);
   const [infoMsg, setInfoMsg] = useState('');
   const [busy, setBusy] = useState(false);
@@ -363,11 +363,19 @@ export default function AuthExperience({ initialTab = 'login', session: propSess
 
   async function handlePasswordLogin(e: React.FormEvent) {
     e.preventDefault();
-    if (!loginEmail.trim() || !loginPassword) {
+    if (!loginPassword) {
+      setErr('Enter your password.');
+      return;
+    }
+    if (!loginEmail.trim() && !session.local_dev_auth) {
       setErr('Enter both your work email and password.');
       return;
     }
-    await submitPostSession({ mode: 'login', email: loginEmail.trim(), password: loginPassword });
+    await submitPostSession({
+      mode: 'login',
+      email: loginEmail.trim() || null,
+      password: loginPassword,
+    });
   }
 
   async function handleSignup(e: React.FormEvent) {
@@ -501,8 +509,8 @@ export default function AuthExperience({ initialTab = 'login', session: propSess
             <h1 style={{ fontSize: 21, margin: 0 }}>{authTab === 'login' ? 'Welcome back to QEVN' : 'Create your QEVN account'}</h1>
             <p style={{ marginTop: 4, marginBottom: 0, fontSize: 13, color: 'var(--muted)' }}>
               {authTab === 'login'
-                ? 'Sign in with Google, GitHub, 6-digit Email OTP, or password.'
-                : 'Use Google, GitHub, or passwordless Email OTP (creates & verifies your account).'}
+                ? 'Sign in with password, 6-digit Email OTP, Google, or GitHub.'
+                : 'Create your account with password, Google, GitHub, or Email OTP.'}
             </p>
           </div>
 
@@ -591,11 +599,11 @@ export default function AuthExperience({ initialTab = 'login', session: propSess
           {authTab === 'login' ? (
             <>
               <div className="scope-seg" style={{ width: '100%', display: 'grid', gridTemplateColumns: '1fr 1fr' }} role="tablist" aria-label="Email sign-in method">
-                <button type="button" className={emailMethod === 'otp' ? 'active' : ''} onClick={() => { setEmailMethod('otp'); setErr(''); }}>
-                  6-Digit Email OTP
-                </button>
                 <button type="button" className={emailMethod === 'password' ? 'active' : ''} onClick={() => { setEmailMethod('password'); setErr(''); }}>
                   Password
+                </button>
+                <button type="button" className={emailMethod === 'otp' ? 'active' : ''} onClick={() => { setEmailMethod('otp'); setErr(''); }}>
+                  6-Digit Email OTP
                 </button>
               </div>
 
@@ -661,15 +669,45 @@ export default function AuthExperience({ initialTab = 'login', session: propSess
                 )
               ) : (
                 <form onSubmit={handlePasswordLogin} style={{ display: 'grid', gap: 12 }}>
+                  {session.local_dev_auth && (
+                    <div className="card-sub" style={{ padding: '10px 12px', display: 'grid', gap: 8 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11.5, color: 'var(--muted)' }}>
+                        <span>Test access: enter password <strong className="mono" style={{ color: 'var(--ink)' }}>001</strong> (Admin) or <strong className="mono" style={{ color: 'var(--ink)' }}>002</strong> (Intern/Dev)</span>
+                      </div>
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className="secondary smallbtn"
+                          onClick={() => { setLoginEmail('admin@qevn.local'); setLoginPassword('001'); setErr(''); }}
+                        >
+                          Fill Admin (001)
+                        </button>
+                        <button
+                          type="button"
+                          className="secondary smallbtn"
+                          onClick={() => { setLoginEmail('neha.intern@qevn.local'); setLoginPassword('002'); setErr(''); }}
+                        >
+                          Fill Intern (002)
+                        </button>
+                        <button
+                          type="button"
+                          className="secondary smallbtn"
+                          onClick={() => { setLoginEmail('arjun.demo@qevn.local'); setLoginPassword('002'); setErr(''); }}
+                        >
+                          Fill Dev (002)
+                        </button>
+                      </div>
+                    </div>
+                  )}
                   <label className="field">
-                    <span>Work email</span>
+                    <span>{session.local_dev_auth ? 'Work email (optional for 001 / 002)' : 'Work email'}</span>
                     <input
                       type="email"
                       value={loginEmail}
                       onChange={(e) => setLoginEmail(e.target.value)}
-                      placeholder="you@company.com"
+                      placeholder={session.local_dev_auth ? 'Optional — or enter 001 / 002 below' : 'you@company.com'}
                       autoComplete="email"
-                      required
+                      required={!session.local_dev_auth}
                     />
                   </label>
                   <label className="field">
@@ -705,11 +743,11 @@ export default function AuthExperience({ initialTab = 'login', session: propSess
           ) : (
             <>
               <div className="scope-seg" style={{ width: '100%', display: 'grid', gridTemplateColumns: '1fr 1fr' }} role="tablist" aria-label="Sign-up method">
-                <button type="button" className={emailMethod === 'otp' ? 'active' : ''} onClick={() => { setEmailMethod('otp'); setErr(''); }}>
-                  Passwordless OTP
-                </button>
                 <button type="button" className={emailMethod === 'password' ? 'active' : ''} onClick={() => { setEmailMethod('password'); setErr(''); }}>
                   Password
+                </button>
+                <button type="button" className={emailMethod === 'otp' ? 'active' : ''} onClick={() => { setEmailMethod('otp'); setErr(''); }}>
+                  Passwordless OTP
                 </button>
               </div>
 

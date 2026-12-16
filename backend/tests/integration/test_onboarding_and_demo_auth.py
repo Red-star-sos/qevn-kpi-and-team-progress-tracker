@@ -164,6 +164,20 @@ async def test_demo_dev_login_002(onboarding_env):
     assert body["user"]["email"] == "arjun.demo@qevn.local"
 
 
+async def test_password_only_login_local_and_prod_guard(onboarding_env, monkeypatch):
+    code_adm, body_adm = await _asgi_json("/auth/login", "POST", {"password": "001", "org_id": onboarding_env["org_id"]})
+    assert code_adm == 200, f"Expected 200 for local password-only 001, got {code_adm}: {body_adm}"
+    assert body_adm["user"]["email"] == "admin@qevn.local"
+
+    code_int, body_int = await _asgi_json("/auth/login", "POST", {"password": "002", "org_id": onboarding_env["org_id"]})
+    assert code_int == 200, f"Expected 200 for local password-only 002, got {code_int}: {body_int}"
+    assert body_int["user"]["email"] in ("neha.intern@qevn.local", "arjun.demo@qevn.local")
+
+    monkeypatch.setenv("QEVN_ENV", "production")
+    code_prod, _ = await _asgi_json("/auth/login", "POST", {"password": "001", "org_id": onboarding_env["org_id"]})
+    assert code_prod == 422
+
+
 async def test_signup_enforces_min_length(onboarding_env):
     code, body = await _asgi_json("/auth/signup", "POST", {
         "email": f"new+{uuid.uuid4().hex[:6]}@example.com",
