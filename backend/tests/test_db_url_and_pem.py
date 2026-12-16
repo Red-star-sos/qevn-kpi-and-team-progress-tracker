@@ -21,6 +21,8 @@ def test_db_url_strips_pooler_params_and_sets_statement_cache(monkeypatch):
     assert sa_args["ssl"] == "require"
     assert sa_args["statement_cache_size"] == 0
     assert sa_args["prepared_statement_cache_size"] == 0
+    assert callable(sa_args["prepared_statement_name_func"])
+    assert sa_args["prepared_statement_name_func"]() != sa_args["prepared_statement_name_func"]()
 
     raw_dsn, raw_args = normalize_asyncpg_connect()
     assert raw_dsn.startswith("postgresql://")

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import uuid
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
@@ -57,6 +58,7 @@ def normalize_asyncpg_url(raw: str | None = None) -> tuple[str, dict[str, Any]]:
     url, args = _clean_db_url_and_args(raw, scheme_prefix="postgresql+asyncpg://")
     if "statement_cache_size" in args:
         args["prepared_statement_cache_size"] = 0
+        args["prepared_statement_name_func"] = lambda: f"__asyncpg_{uuid.uuid4().hex}__"
     return url, args
 
 
