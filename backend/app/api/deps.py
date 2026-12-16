@@ -16,7 +16,7 @@ from app.services.jwks import verification_keys
 _db_url, _db_connect_args = normalize_asyncpg_url()
 _engine_kwargs = {"connect_args": _db_connect_args, "pool_pre_ping": True}
 if os.environ.get("VERCEL"):
-    _engine_kwargs["poolclass"] = NullPool
+    _engine_kwargs.update({"pool_size": 2, "max_overflow": 3, "pool_recycle": 120})
 engine = create_async_engine(_db_url, **_engine_kwargs)
 SessionLocal = async_sessionmaker(engine, expire_on_commit=False, autobegin=False)
 
@@ -70,16 +70,22 @@ async def get_principal(request: Request, session: AsyncSession = Depends(get_se
     if u["status"] != "active":
         raise HTTPException(401, f"Account is {u['status']}. Contact an administrator.")
     async with session.begin():
-        rows = (await session.execute(text("""
-            SELECT rp.module, rp.action, rp.scope FROM user_roles ur JOIN users u ON u.id=ur.user_id
-            JOIN roles r ON r.id=ur.role_id AND r.status='active' AND r.org_id=u.org_id
-            JOIN role_permissions rp ON rp.role_id=r.id
-            WHERE ur.user_id=:u AND ur.revoked_at IS NULL AND ur.effective_from<=now() AND (ur.effective_to IS NULL OR ur.effective_to>now())"""), {"u": u["id"]})).all()
-        mt = {str(r[0]) for r in (await session.execute(text("SELECT id FROM teams WHERE manager_id=:u"), {"u": u["id"]})).all()}
-        md = {str(r[0]) for r in (await session.execute(text("SELECT id FROM departments WHERE manager_id=:u"), {"u": u["id"]})).all()}
+        meta = (await session.execute(text("""
+            SELECT
+              COALESCE((SELECT json_agg(json_build_array(rp.module, rp.action, rp.scope))
+                        FROM user_roles ur
+                        JOIN roles r ON r.id=ur.role_id AND r.status='active' AND r.org_id=:org
+                        JOIN role_permissions rp ON rp.role_id=r.id
+                        WHERE ur.user_id=:u AND ur.revoked_at IS NULL
+                          AND ur.effective_from<=now() AND (ur.effective_to IS NULL OR ur.effective_to>now())), '[]'::json) AS perms,
+              COALESCE((SELECT array_agg(id::text) FROM teams WHERE manager_id=:u), '{}') AS mt,
+              COALESCE((SELECT array_agg(id::text) FROM departments WHERE manager_id=:u), '{}') AS md
+        """), {"u": u["id"], "org": u["org_id"]})).mappings().one()
     grants: dict[tuple[str, str], set[str]] = {}
-    for m, a, sc in rows:
+    for m, a, sc in (meta["perms"] or []):
         grants.setdefault((m, a), set()).add(sc)
+    mt = set(meta["mt"] or ())
+    md = set(meta["md"] or ())
     ctx = UserCtx(str(u["id"]), str(u["org_id"]), str(u["department_id"]) if u["department_id"] else None,
                   str(u["team_id"]) if u["team_id"] else None, str(u["manager_id"]) if u["manager_id"] else None)
     request.state.org_id, request.state.user_id = str(u["org_id"]), str(u["id"])      # picked up by the access-log middleware
