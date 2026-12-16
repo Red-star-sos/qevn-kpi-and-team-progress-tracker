@@ -20,6 +20,7 @@ def test_db_url_strips_pooler_params_and_sets_statement_cache(monkeypatch):
     assert "connection_limit" not in sa_url
     assert sa_args["ssl"] == "require"
     assert sa_args["statement_cache_size"] == 0
+    assert sa_args["prepared_statement_cache_size"] == 0
 
     raw_dsn, raw_args = normalize_asyncpg_connect()
     assert raw_dsn.startswith("postgresql://")

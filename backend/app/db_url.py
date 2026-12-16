@@ -54,7 +54,10 @@ def _clean_db_url_and_args(raw: str | None, *, scheme_prefix: str) -> tuple[str,
 
 def normalize_asyncpg_url(raw: str | None = None) -> tuple[str, dict[str, Any]]:
     """Return `(sqlalchemy_asyncpg_url, connect_args)` safe for SQLAlchemy `create_async_engine`."""
-    return _clean_db_url_and_args(raw, scheme_prefix="postgresql+asyncpg://")
+    url, args = _clean_db_url_and_args(raw, scheme_prefix="postgresql+asyncpg://")
+    if "statement_cache_size" in args:
+        args["prepared_statement_cache_size"] = 0
+    return url, args
 
 
 def normalize_asyncpg_connect(raw: str | None = None) -> tuple[str, dict[str, Any]]:
