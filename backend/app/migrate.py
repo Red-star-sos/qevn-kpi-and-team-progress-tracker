@@ -19,14 +19,16 @@ from pathlib import Path
 
 import asyncpg
 
+from app.db_url import normalize_libpq_dsn
+
 LOCK_KEY = 7_340_007  # pg_advisory_lock key: serialises concurrent migrators (compose replicas)
 
 
 def _dsn() -> str:
-    url = os.environ.get("DATABASE_URL", "")
+    url = normalize_libpq_dsn()
     if not url:
         raise SystemExit("DATABASE_URL is required")
-    return url.replace("postgresql+asyncpg://", "postgresql://")
+    return url
 
 
 def migrations_dir() -> Path:

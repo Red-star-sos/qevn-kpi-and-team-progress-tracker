@@ -72,6 +72,8 @@ export type SessionInfo = {
   google_oauth_enabled?: boolean;
   github_oauth_enabled?: boolean;
   resend_configured?: boolean;
+  database_configured?: boolean;
+  better_auth_secret_configured?: boolean;
   mail_provider?: string;
   smtp_configured?: boolean;
   last_session_hint?: LastSessionHint | null;

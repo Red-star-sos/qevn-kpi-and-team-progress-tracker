@@ -580,8 +580,8 @@ export default function AuthExperience({ initialTab = 'login', session: propSess
               <span>
                 Add{' '}
                 <code className="mono">{configNotice === 'google' ? 'GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET' : 'GITHUB_CLIENT_ID / GITHUB_CLIENT_SECRET'}</code>{' '}
-                to <code className="mono">.env</code> and set the redirect URI to{' '}
-                <code className="mono">{`http://localhost:3000/api/auth/callback/${configNotice}`}</code>.
+                in your environment variables (and redeploy), and set the Authorized Redirect URI to{' '}
+                <code className="mono">{`${typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000'}/api/auth/callback/${configNotice}`}</code>.
               </span>
             </div>
           )}

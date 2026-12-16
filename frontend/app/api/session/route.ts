@@ -71,6 +71,9 @@ export async function GET(request: NextRequest) {
     // Non-fatal: login UI still shows fallback state cleanly.
   }
 
+  const databaseConfigured = Boolean(process.env.DATABASE_URL?.trim());
+  const betterAuthSecretConfigured = Boolean((process.env.BETTER_AUTH_SECRET?.trim() || '').length >= 32);
+
   return NextResponse.json({
     connected,
     auth_provider: active.provider,
@@ -78,6 +81,8 @@ export async function GET(request: NextRequest) {
     google_oauth_enabled: googleOauthEnabled,
     github_oauth_enabled: githubOauthEnabled,
     resend_configured: resendConfigured,
+    database_configured: databaseConfigured,
+    better_auth_secret_configured: betterAuthSecretConfigured,
     mail_provider: mailProvider,
     smtp_configured: smtpConfigured,
     last_session_hint: lastSessionHint,
@@ -95,7 +100,12 @@ async function exchangeAuthRoute(endpoint: string, payload: Record<string, any>)
   });
   const data = await res.json().catch(() => null);
   if (!res.ok) {
-    const detail = typeof data?.detail === 'string' ? data.detail : 'Authentication failed.';
+    const detail =
+      typeof data?.detail === 'string'
+        ? data.detail
+        : res.status >= 500
+          ? `Backend authentication error (HTTP ${res.status}). Check backend DATABASE_URL, JWT keys, and database migrations.`
+          : 'Authentication failed.';
     return { error: detail, status: res.status };
   }
   return {

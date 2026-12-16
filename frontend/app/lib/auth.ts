@@ -11,13 +11,33 @@ declare global {
   var __qevnBetterAuth: ReturnType<typeof createAuthInstance> | undefined;
 }
 
+function normalizePgConfig(rawUrl: string): { connectionString: string; ssl?: { rejectUnauthorized: boolean } | false } {
+  let cleaned = rawUrl.trim();
+  if (cleaned.startsWith('postgresql+asyncpg://')) {
+    cleaned = 'postgresql://' + cleaned.slice('postgresql+asyncpg://'.length);
+  } else if (cleaned.startsWith('postgres://')) {
+    cleaned = 'postgresql://' + cleaned.slice('postgres://'.length);
+  }
+  const u = new URL(cleaned);
+  const sslMode = (u.searchParams.get('sslmode') || '').toLowerCase();
+  u.searchParams.delete('channel_binding');
+  const isLocalHost = ['localhost', '127.0.0.1', 'db'].includes(u.hostname);
+  const needsSsl = sslMode === 'require' || sslMode === 'verify-full' || sslMode === 'verify-ca' || (Boolean(process.env.VERCEL) && !isLocalHost && sslMode !== 'disable');
+  if (needsSsl) {
+    u.searchParams.delete('sslmode');
+    return { connectionString: u.toString(), ssl: { rejectUnauthorized: false } };
+  }
+  return { connectionString: u.toString() };
+}
+
 function getPool(): Pool {
   if (!globalThis.__qevnAuthPool) {
-    const connectionString = process.env.DATABASE_URL;
-    if (!connectionString) {
+    const rawUrl = process.env.DATABASE_URL?.trim();
+    if (!rawUrl) {
       throw new Error('DATABASE_URL must be configured for Better Auth PostgreSQL persistence.');
     }
-    globalThis.__qevnAuthPool = new Pool({ connectionString });
+    const pgCfg = normalizePgConfig(rawUrl);
+    globalThis.__qevnAuthPool = new Pool(pgCfg);
   }
   return globalThis.__qevnAuthPool;
 }
@@ -30,12 +50,26 @@ function getAuthSecret(): string {
   return secret;
 }
 
-function createAuthInstance() {
+function resolveOrigins() {
+  const prodHost = process.env.VERCEL_PROJECT_PRODUCTION_URL?.trim();
+  const deployHost = process.env.VERCEL_URL?.trim();
+  const prodOrigin = prodHost ? `https://${prodHost.replace(/^https?:\/\//, '')}` : '';
+  const deployOrigin = deployHost ? `https://${deployHost.replace(/^https?:\/\//, '')}` : '';
   const baseURL = (
-    process.env.BETTER_AUTH_URL ||
-    process.env.NEXT_PUBLIC_APP_URL ||
+    process.env.BETTER_AUTH_URL?.trim() ||
+    process.env.NEXT_PUBLIC_APP_URL?.trim() ||
+    prodOrigin ||
+    deployOrigin ||
     'http://localhost:3000'
   ).replace(/\/+$/, '');
+  const trustedOrigins = Array.from(
+    new Set([baseURL, prodOrigin, deployOrigin, 'http://localhost:3000'].filter(Boolean)),
+  );
+  return { baseURL, trustedOrigins };
+}
+
+function createAuthInstance() {
+  const { baseURL, trustedOrigins } = resolveOrigins();
 
   const googleId = process.env.GOOGLE_CLIENT_ID?.trim();
   const googleSecret = process.env.GOOGLE_CLIENT_SECRET?.trim();
@@ -55,6 +89,7 @@ function createAuthInstance() {
     socialProviders.github = {
       clientId: githubId,
       clientSecret: githubSecret,
+      redirectURI: `${baseURL}/api/auth/callback/github`,
       scope: ['read:user', 'user:email'],
     };
   }
@@ -64,7 +99,7 @@ function createAuthInstance() {
     baseURL,
     secret: getAuthSecret(),
     database: getPool(),
-    trustedOrigins: [baseURL, 'http://localhost:3000'],
+    trustedOrigins,
     user: {
       modelName: 'ba_user',
     },
