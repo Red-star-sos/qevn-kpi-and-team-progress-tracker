@@ -19,7 +19,7 @@ from pathlib import Path
 
 import asyncpg
 
-from app.db_url import normalize_asyncpg_connect
+from app.db_url import configured_database_url, normalize_asyncpg_connect
 
 LOCK_KEY = 7_340_007  # pg_advisory_lock key: serialises concurrent migrators (compose replicas)
 _MIGRATED_OK = False
@@ -114,7 +114,7 @@ async def ensure_migrated_once(dsn: str | None = None) -> None:
     global _MIGRATED_OK
     if _MIGRATED_OK or os.getenv("AUTO_MIGRATE", "true").strip().lower() in ("0", "false", "no"):
         return
-    if not (dsn or os.environ.get("DATABASE_URL", "").strip()):
+    if not (dsn or configured_database_url()):
         return
     loop_id = id(asyncio.get_running_loop())
     lock = _LOOP_LOCKS.setdefault(loop_id, asyncio.Lock())

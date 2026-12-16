@@ -6,9 +6,18 @@ from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 
+def configured_database_url() -> str:
+    """Return the first configured PostgreSQL URL across standard and Vercel/Supabase env names."""
+    for key in ("DATABASE_URL", "POSTGRES_URL", "POSTGRES_PRISMA_URL", "POSTGRES_URL_NON_POOLING"):
+        val = (os.environ.get(key) or "").strip()
+        if val:
+            return val
+    return ""
+
+
 def _clean_db_url_and_args(raw: str | None, *, scheme_prefix: str) -> tuple[str, dict[str, Any]]:
     """Strip pooler/libpq URL params incompatible with asyncpg and build safe `connect_args`."""
-    url = (raw or os.environ.get("DATABASE_URL") or f"{scheme_prefix}qevn:qevn@localhost/qevn").strip()
+    url = (raw or configured_database_url() or f"{scheme_prefix}qevn:qevn@localhost/qevn").strip()
     if url.startswith("postgres://"):
         url = scheme_prefix + url[len("postgres://") :]
     elif url.startswith("postgresql+asyncpg://"):
@@ -50,7 +59,7 @@ def normalize_asyncpg_url(raw: str | None = None) -> tuple[str, dict[str, Any]]:
 
 def normalize_asyncpg_connect(raw: str | None = None) -> tuple[str, dict[str, Any]]:
     """Return `(postgresql_dsn, connect_args)` safe for direct `asyncpg.connect(...)`."""
-    if not (raw or os.environ.get("DATABASE_URL") or "").strip():
+    if not (raw or configured_database_url()):
         return "", {}
     return _clean_db_url_and_args(raw, scheme_prefix="postgresql://")
 

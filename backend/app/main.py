@@ -6,6 +6,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from app.config import cors_origins, is_production
+from app.db_url import configured_database_url
 from app.middleware import ObservabilityMiddleware, RateLimitMiddleware, SecurityHeadersMiddleware, configure_logging
 from app.migrate import ensure_migrated_once
 from app.services import metrics as metrics_svc
@@ -67,7 +68,7 @@ async def sqlalchemy_exception_handler(_request: Request, exc: SQLAlchemyError):
 
 @app.exception_handler(OSError)
 async def os_network_exception_handler(_request: Request, _exc: OSError):
-    if os.getenv("VERCEL") and not os.getenv("DATABASE_URL", "").strip():
+    if os.getenv("VERCEL") and not configured_database_url():
         return JSONResponse(status_code=503, content={"detail": "Backend DATABASE_URL environment variable is not configured."})
     return JSONResponse(status_code=503, content={"detail": "Backend could not reach PostgreSQL or an upstream dependency. Verify DATABASE_URL and network access."})
 # order: last added is outermost. Observability wraps everything so even 429/CORS responses are logged.

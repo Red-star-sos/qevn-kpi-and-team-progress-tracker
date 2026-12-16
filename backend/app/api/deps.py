@@ -8,7 +8,7 @@ from fastapi import Depends, Header, HTTPException, Request
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
-from app.db_url import normalize_asyncpg_url
+from app.db_url import configured_database_url, normalize_asyncpg_url
 from app.domain.rbac import Principal, UserCtx, allows, scopes_for
 from app.migrate import ensure_migrated_once
 from app.services.jwks import verification_keys
@@ -22,7 +22,7 @@ SessionLocal = async_sessionmaker(engine, expire_on_commit=False, autobegin=Fals
 
 
 async def get_session() -> AsyncIterator[AsyncSession]:
-    if os.environ.get("VERCEL") and not os.environ.get("DATABASE_URL", "").strip():
+    if os.environ.get("VERCEL") and not configured_database_url():
         raise HTTPException(503, "Backend DATABASE_URL environment variable is not configured.")
     try:
         await ensure_migrated_once()

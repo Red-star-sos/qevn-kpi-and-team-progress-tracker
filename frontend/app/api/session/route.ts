@@ -71,7 +71,14 @@ export async function GET(request: NextRequest) {
     // Non-fatal: login UI still shows fallback state cleanly.
   }
 
-  const databaseConfigured = Boolean(process.env.DATABASE_URL?.trim());
+  const databaseConfigured = Boolean(
+    (
+      process.env.DATABASE_URL ||
+      process.env.POSTGRES_URL ||
+      process.env.POSTGRES_PRISMA_URL ||
+      process.env.POSTGRES_URL_NON_POOLING
+    )?.trim(),
+  );
   const betterAuthSecretConfigured = Boolean((process.env.BETTER_AUTH_SECRET?.trim() || '').length >= 32);
 
   return NextResponse.json({

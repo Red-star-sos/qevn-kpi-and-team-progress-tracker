@@ -21,6 +21,8 @@ function normalizePgConfig(rawUrl: string): { connectionString: string; ssl?: { 
   const u = new URL(cleaned);
   const sslMode = (u.searchParams.get('sslmode') || '').toLowerCase();
   u.searchParams.delete('channel_binding');
+  u.searchParams.delete('pgbouncer');
+  u.searchParams.delete('supa');
   const isLocalHost = ['localhost', '127.0.0.1', 'db'].includes(u.hostname);
   const needsSsl = sslMode === 'require' || sslMode === 'verify-full' || sslMode === 'verify-ca' || (Boolean(process.env.VERCEL) && !isLocalHost && sslMode !== 'disable');
   if (needsSsl) {
@@ -32,7 +34,13 @@ function normalizePgConfig(rawUrl: string): { connectionString: string; ssl?: { 
 
 function getPool(): Pool {
   if (!globalThis.__qevnAuthPool) {
-    const rawUrl = process.env.DATABASE_URL?.trim();
+    const rawUrl = (
+      process.env.DATABASE_URL ||
+      process.env.POSTGRES_URL ||
+      process.env.POSTGRES_PRISMA_URL ||
+      process.env.POSTGRES_URL_NON_POOLING ||
+      ''
+    ).trim();
     if (!rawUrl) {
       throw new Error('DATABASE_URL must be configured for Better Auth PostgreSQL persistence.');
     }
