@@ -3,11 +3,13 @@ import os
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 from app.config import cors_origins, is_production
 from app.middleware import ObservabilityMiddleware, RateLimitMiddleware, SecurityHeadersMiddleware, configure_logging
+from app.migrate import ensure_migrated_once
 from app.services import metrics as metrics_svc
 from app.services.jwks import published_jwks
-from sqlalchemy import text
 from app.api import assistant, attendance, auth, billing, collab, daily, files, forecasts, github, goals, organization, reports, tasks, workspace
 from app.realtime import router as realtime_router
 from app.api.deps import engine
@@ -36,6 +38,10 @@ _init_sentry()
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     try:
+        await ensure_migrated_once()
+    except Exception:
+        pass        # DB readiness and actionable errors are surfaced by /health/ready and get_session()
+    try:
         ensure_bucket_cors()
     except Exception:
         pass        # object storage readiness is reported by /health/ready, not by process start
@@ -44,6 +50,26 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(title="QEVN KPI & KRA Platform", lifespan=lifespan,
               docs_url=None if is_production() else "/docs", redoc_url=None, openapi_url=None if is_production() else "/openapi.json")
+
+
+@app.exception_handler(SQLAlchemyError)
+async def sqlalchemy_exception_handler(_request: Request, exc: SQLAlchemyError):
+    msg = str(getattr(exc, "orig", exc) or "")
+    low = msg.lower()
+    if "does not exist" in low and ("relation" in low or "column" in low):
+        detail = "Database schema is missing or migrations have not completed. Verify backend migrations and DATABASE_URL."
+    elif "password authentication" in low or "no pg_hba.conf" in low or "ssl" in low:
+        detail = "Database rejected credentials or SSL mode. Verify DATABASE_URL in your environment variables."
+    else:
+        detail = "Database query error on backend service. Verify DATABASE_URL, SSL settings, and migrations."
+    return JSONResponse(status_code=503, content={"detail": detail})
+
+
+@app.exception_handler(OSError)
+async def os_network_exception_handler(_request: Request, _exc: OSError):
+    if os.getenv("VERCEL") and not os.getenv("DATABASE_URL", "").strip():
+        return JSONResponse(status_code=503, content={"detail": "Backend DATABASE_URL environment variable is not configured."})
+    return JSONResponse(status_code=503, content={"detail": "Backend could not reach PostgreSQL or an upstream dependency. Verify DATABASE_URL and network access."})
 # order: last added is outermost. Observability wraps everything so even 429/CORS responses are logged.
 app.add_middleware(RateLimitMiddleware)
 app.add_middleware(SecurityHeadersMiddleware)

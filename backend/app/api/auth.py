@@ -96,7 +96,19 @@ def issue_user_token(auth_subject: str, *, ttl_seconds: int = 86400) -> str:
         "exp": int((now + timedelta(seconds=ttl_seconds)).timestamp()),
     }
     from app.services.jwks import kid_for_public_pem, public_pem_from_private
-    return jwt.encode(claims, private_key, algorithm="RS256", headers={"kid": kid_for_public_pem(public_pem_from_private(private_key))})
+    try:
+        kid = kid_for_public_pem(public_pem_from_private(private_key))
+        return jwt.encode(claims, private_key, algorithm="RS256", headers={"kid": kid})
+    except Exception:
+        raise HTTPException(503, "JWT_PRIVATE_KEY is invalid or malformed. Check PEM formatting in your environment variables.") from None
+
+
+async def _safe_login_auto_start(s: AsyncSession, *, user_id: str, device_id: str) -> None:
+    """Best-effort attendance timer start on login; never blocks authentication with HTTP 500."""
+    try:
+        await ensure_login_auto_start(s, user_id=user_id, device_id=device_id)
+    except Exception:
+        return
 
 
 def google_oauth_credentials() -> tuple[str, str]:
@@ -368,7 +380,7 @@ async def local_login(b: LocalLoginBody, s: AsyncSession = Depends(get_session))
             raise HTTPException(403, f"Account is {u['status']} and cannot sign in.")
         await s.execute(text("UPDATE users SET last_login_at = clock_timestamp() WHERE id = :u"), {"u": u["id"]})
 
-    await ensure_login_auto_start(s, user_id=str(u["id"]), device_id=(b.device_id or "qevn-web"))
+    await _safe_login_auto_start(s, user_id=str(u["id"]), device_id=(b.device_id or "qevn-web"))
     ttl = _session_ttl(b.remember_me, default_ttl=3600)
     token = issue_user_token(u["auth_subject"], ttl_seconds=ttl)
     return {"token": token, "expires_in": ttl, "user": await _user_session_view(s, str(u["id"]))}
@@ -470,7 +482,7 @@ async def signup(b: SignupBody, s: AsyncSession = Depends(get_session)):
         )
 
     await _send_verification(s, str(user_row["id"]), org_id, user_row["email"], user_row["name"])
-    await ensure_login_auto_start(s, user_id=str(user_row["id"]), device_id=(b.device_id or "qevn-web"))
+    await _safe_login_auto_start(s, user_id=str(user_row["id"]), device_id=(b.device_id or "qevn-web"))
     ttl = _session_ttl(b.remember_me)
     token = issue_user_token(auth_sub, ttl_seconds=ttl)
     view = await _user_session_view(s, str(user_row["id"]))
@@ -523,7 +535,7 @@ async def password_login(b: PasswordLoginBody, s: AsyncSession = Depends(get_ses
             {"o": matched["org_id"], "u": matched["id"], "us": str(matched["id"]), "a": json.dumps({"method": "password"})},
         )
 
-    await ensure_login_auto_start(s, user_id=str(matched["id"]), device_id=(b.device_id or "qevn-web"))
+    await _safe_login_auto_start(s, user_id=str(matched["id"]), device_id=(b.device_id or "qevn-web"))
     ttl = _session_ttl(b.remember_me)
     token = issue_user_token(matched["auth_subject"], ttl_seconds=ttl)
     return {
@@ -679,7 +691,7 @@ async def google_code_exchange(b: GoogleExchangeBody, s: AsyncSession = Depends(
         name=str(info.get("name") or info["email"]),
         avatar_url=info.get("picture"),
     )
-    await ensure_login_auto_start(s, user_id=str(user["id"]), device_id=(b.device_id or "qevn-web"))
+    await _safe_login_auto_start(s, user_id=str(user["id"]), device_id=(b.device_id or "qevn-web"))
     ttl = _session_ttl(b.remember_me)
     token = issue_user_token(user["auth_subject"], ttl_seconds=ttl)
     return {
@@ -730,7 +742,7 @@ async def google_token_or_sandbox(b: GoogleAuthBody, s: AsyncSession = Depends(g
     else:
         raise HTTPException(422, "Provide Google credential or enable dev_google in local mode.")
 
-    await ensure_login_auto_start(s, user_id=str(user["id"]), device_id=(b.device_id or "qevn-web"))
+    await _safe_login_auto_start(s, user_id=str(user["id"]), device_id=(b.device_id or "qevn-web"))
     ttl = _session_ttl(b.remember_me)
     token = issue_user_token(user["auth_subject"], ttl_seconds=ttl)
     return {
@@ -787,7 +799,7 @@ async def github_login_exchange(b: GithubExchangeBody, s: AsyncSession = Depends
     async with s.begin():
         await s.execute(text("UPDATE users SET github_username=COALESCE(github_username,:g), github_profile_url=COALESCE(github_profile_url,:u), email_verified_at=COALESCE(email_verified_at, now()) WHERE id=:i"),
                         {"g": me.get("login"), "u": me.get("html_url"), "i": user["id"]})
-    await ensure_login_auto_start(s, user_id=str(user["id"]), device_id=(b.device_id or "qevn-web"))
+    await _safe_login_auto_start(s, user_id=str(user["id"]), device_id=(b.device_id or "qevn-web"))
     ttl = _session_ttl(b.remember_me)
     return {"token": issue_user_token(user["auth_subject"], ttl_seconds=ttl), "expires_in": ttl,
             "user": await _user_session_view(s, str(user["id"]))}
@@ -1170,7 +1182,7 @@ async def verify_auth_otp(b: OtpVerifyBody, s: AsyncSession = Depends(get_sessio
             },
         )
 
-    await ensure_login_auto_start(s, user_id=user_id, device_id=(b.device_id or "qevn-web"))
+    await _safe_login_auto_start(s, user_id=user_id, device_id=(b.device_id or "qevn-web"))
     ttl = _session_ttl(b.remember_me)
     token = issue_user_token(auth_sub, ttl_seconds=ttl)
     return {"token": token, "expires_in": ttl, "user": await _user_session_view(s, user_id)}
@@ -1410,7 +1422,7 @@ async def accept_invite(b: AcceptInviteBody, s: AsyncSession = Depends(get_sessi
         await s.execute(text("INSERT INTO user_roles(user_id, role_id) VALUES (:u,:r) ON CONFLICT DO NOTHING"), {"u": u["id"], "r": role_id})
         await s.execute(text("INSERT INTO audit_logs(org_id,actor_id,action,entity_type,entity_id,after) VALUES (:o,:u,'auth.invite_accepted','user',:us,CAST(:a AS jsonb))"),
                         {"o": org_id, "u": u["id"], "us": str(u["id"]), "a": json.dumps({"invite_id": str(inv["id"]), "employment_type": inv["employment_type"]})})
-    await ensure_login_auto_start(s, user_id=str(u["id"]), device_id=(b.device_id or "qevn-web"))
+    await _safe_login_auto_start(s, user_id=str(u["id"]), device_id=(b.device_id or "qevn-web"))
     return {"token": issue_user_token(auth_sub, ttl_seconds=86400), "expires_in": 86400,
             "user": {"id": str(u["id"]), "name": u["name"], "email": u["email"], "org_id": org_id}}
 
@@ -1574,7 +1586,7 @@ async def provision_better_auth_user(s: AsyncSession, claims: dict[str, Any]) ->
             )
             user_row = dict(created)
 
-    await ensure_login_auto_start(s, user_id=str(user_row["id"]), device_id="qevn-web")
+    await _safe_login_auto_start(s, user_id=str(user_row["id"]), device_id="qevn-web")
     return user_row
 
 
@@ -1583,5 +1595,5 @@ async def sync_login_attendance(p: Principal = Depends(get_principal), s: AsyncS
     """Ensure active workday attendance auto-start runs when a Better Auth user signs in."""
     async with s.begin():
         await s.execute(text("UPDATE users SET last_login_at = clock_timestamp() WHERE id = :u"), {"u": p.user.user_id})
-    await ensure_login_auto_start(s, user_id=p.user.user_id, device_id=(device_id or "qevn-web"))
+    await _safe_login_auto_start(s, user_id=p.user.user_id, device_id=(device_id or "qevn-web"))
     return {"ok": True}

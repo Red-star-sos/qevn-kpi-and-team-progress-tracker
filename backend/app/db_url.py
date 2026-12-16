@@ -6,19 +6,24 @@ from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 
-def normalize_asyncpg_url(raw: str | None = None) -> tuple[str, dict[str, Any]]:
-    """Return `(sqlalchemy_asyncpg_url, connect_args)` safe for SQLAlchemy `create_async_engine`."""
-    url = (raw or os.environ.get("DATABASE_URL") or "postgresql+asyncpg://qevn:qevn@localhost/qevn").strip()
+def _clean_db_url_and_args(raw: str | None, *, scheme_prefix: str) -> tuple[str, dict[str, Any]]:
+    """Strip pooler/libpq URL params incompatible with asyncpg and build safe `connect_args`."""
+    url = (raw or os.environ.get("DATABASE_URL") or f"{scheme_prefix}qevn:qevn@localhost/qevn").strip()
     if url.startswith("postgres://"):
-        url = "postgresql+asyncpg://" + url[len("postgres://") :]
+        url = scheme_prefix + url[len("postgres://") :]
+    elif url.startswith("postgresql+asyncpg://"):
+        url = scheme_prefix + url[len("postgresql+asyncpg://") :]
     elif url.startswith("postgresql://"):
-        url = "postgresql+asyncpg://" + url[len("postgresql://") :]
+        url = scheme_prefix + url[len("postgresql://") :]
 
     parsed = urlparse(url)
     q = dict(parse_qsl(parsed.query, keep_blank_values=True))
     sslmode = (q.pop("sslmode", "") or "").lower()
     q.pop("channel_binding", None)
     ssl_param = (q.pop("ssl", "") or "").lower()
+    pgbouncer = (q.pop("pgbouncer", "") or "").lower()
+    for pooler_key in ("connection_limit", "pool_timeout", "schema", "supa"):
+        q.pop(pooler_key, None)
 
     connect_args: dict[str, Any] = {}
     if sslmode in ("require", "verify-ca", "verify-full") or ssl_param in ("true", "1", "require"):
@@ -28,16 +33,29 @@ def normalize_asyncpg_url(raw: str | None = None) -> tuple[str, dict[str, Any]]:
     elif os.environ.get("VERCEL") and parsed.hostname not in (None, "localhost", "127.0.0.1", "db"):
         connect_args["ssl"] = "require"
 
+    # Transaction poolers (PgBouncer / Supabase :6543 / Neon -pooler) reject prepared statements.
+    host = (parsed.hostname or "").lower()
+    if pgbouncer in ("true", "1", "yes") or "-pooler" in host or parsed.port == 6543 or os.environ.get("VERCEL"):
+        connect_args["statement_cache_size"] = 0
+
     clean_query = urlencode(list(q.items()))
     clean_url = urlunparse(parsed._replace(query=clean_query))
     return clean_url, connect_args
 
 
+def normalize_asyncpg_url(raw: str | None = None) -> tuple[str, dict[str, Any]]:
+    """Return `(sqlalchemy_asyncpg_url, connect_args)` safe for SQLAlchemy `create_async_engine`."""
+    return _clean_db_url_and_args(raw, scheme_prefix="postgresql+asyncpg://")
+
+
+def normalize_asyncpg_connect(raw: str | None = None) -> tuple[str, dict[str, Any]]:
+    """Return `(postgresql_dsn, connect_args)` safe for direct `asyncpg.connect(...)`."""
+    if not (raw or os.environ.get("DATABASE_URL") or "").strip():
+        return "", {}
+    return _clean_db_url_and_args(raw, scheme_prefix="postgresql://")
+
+
 def normalize_libpq_dsn(raw: str | None = None) -> str:
     """Return a plain `postgresql://` DSN compatible with `asyncpg.connect` and `node-postgres`."""
-    url = (raw or os.environ.get("DATABASE_URL") or "").strip()
-    if url.startswith("postgresql+asyncpg://"):
-        return "postgresql://" + url[len("postgresql+asyncpg://") :]
-    if url.startswith("postgres://"):
-        return "postgresql://" + url[len("postgres://") :]
+    url, _ = normalize_asyncpg_connect(raw)
     return url

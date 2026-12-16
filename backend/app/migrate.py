@@ -19,23 +19,30 @@ from pathlib import Path
 
 import asyncpg
 
-from app.db_url import normalize_libpq_dsn
+from app.db_url import normalize_asyncpg_connect
 
 LOCK_KEY = 7_340_007  # pg_advisory_lock key: serialises concurrent migrators (compose replicas)
+_MIGRATED_OK = False
+_LOOP_LOCKS: dict[int, asyncio.Lock] = {}
 
 
-def _dsn() -> str:
-    url = normalize_libpq_dsn()
+def _connect_params(dsn: str | None = None) -> tuple[str, dict]:
+    url, kwargs = normalize_asyncpg_connect(dsn)
     if not url:
-        raise SystemExit("DATABASE_URL is required")
-    return url
+        raise RuntimeError("DATABASE_URL is required")
+    return url, kwargs
 
 
 def migrations_dir() -> Path:
-    for cand in (os.environ.get("MIGRATIONS_DIR"), "/app/db/migrations", str(Path(__file__).resolve().parents[2] / "db" / "migrations")):
+    for cand in (
+        os.environ.get("MIGRATIONS_DIR"),
+        "/app/db/migrations",
+        str(Path(__file__).resolve().parents[1] / "db" / "migrations"),
+        str(Path(__file__).resolve().parents[2] / "db" / "migrations"),
+    ):
         if cand and Path(cand).is_dir():
             return Path(cand)
-    raise SystemExit("migrations directory not found (set MIGRATIONS_DIR)")
+    raise RuntimeError("migrations directory not found (set MIGRATIONS_DIR)")
 
 
 def discover(directory: Path) -> list[tuple[str, Path]]:
@@ -53,7 +60,8 @@ def _checksum(path: Path) -> str:
 
 async def run(status_only: bool = False, directory: Path | None = None, dsn: str | None = None) -> dict:
     directory = directory or migrations_dir()
-    conn = await asyncpg.connect(dsn or _dsn())
+    url, connect_kwargs = _connect_params(dsn)
+    conn = await asyncpg.connect(url, **connect_kwargs)
     applied_now: list[str] = []
     try:
         await conn.execute("SELECT pg_advisory_lock($1)", LOCK_KEY)
@@ -99,6 +107,36 @@ async def run(status_only: bool = False, directory: Path | None = None, dsn: str
             await conn.execute("SELECT pg_advisory_unlock($1)", LOCK_KEY)
         finally:
             await conn.close()
+
+
+async def ensure_migrated_once(dsn: str | None = None) -> None:
+    """Fast per-process guard that initializes schema/migrations automatically when needed (e.g. Vercel serverless)."""
+    global _MIGRATED_OK
+    if _MIGRATED_OK or os.getenv("AUTO_MIGRATE", "true").strip().lower() in ("0", "false", "no"):
+        return
+    if not (dsn or os.environ.get("DATABASE_URL", "").strip()):
+        return
+    loop_id = id(asyncio.get_running_loop())
+    lock = _LOOP_LOCKS.setdefault(loop_id, asyncio.Lock())
+    async with lock:
+        if _MIGRATED_OK:
+            return
+        directory = migrations_dir()
+        migs = discover(directory)
+        url, connect_kwargs = _connect_params(dsn)
+        conn = await asyncpg.connect(url, **connect_kwargs)
+        try:
+            has_core = await conn.fetchval("SELECT to_regclass('public.organizations') IS NOT NULL")
+            has_mig_table = await conn.fetchval("SELECT to_regclass('public.schema_migrations') IS NOT NULL")
+            if has_core and has_mig_table:
+                applied = {r["version"] for r in await conn.fetch("SELECT version FROM schema_migrations")}
+                if all(v in applied for v, _ in migs):
+                    _MIGRATED_OK = True
+                    return
+        finally:
+            await conn.close()
+        await run(status_only=False, directory=directory, dsn=dsn)
+        _MIGRATED_OK = True
 
 
 def main() -> None:

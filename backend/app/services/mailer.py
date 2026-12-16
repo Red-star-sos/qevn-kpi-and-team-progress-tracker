@@ -53,7 +53,7 @@ def provider() -> str:
 
 
 def _from_addr() -> str:
-    return os.getenv("MAIL_FROM", "QEVN <no-reply@qevn.local>")
+    return os.getenv("RESEND_FROM", "").strip() or os.getenv("MAIL_FROM", "QEVN <no-reply@qevn.local>").strip()
 
 
 def _post_json(url: str, headers: dict[str, str], body: dict) -> None:

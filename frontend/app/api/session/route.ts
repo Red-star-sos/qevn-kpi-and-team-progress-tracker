@@ -92,6 +92,12 @@ export async function GET(request: NextRequest) {
 }
 
 async function exchangeAuthRoute(endpoint: string, payload: Record<string, any>) {
+  if (process.env.VERCEL && !process.env.QEVN_API_URL?.trim()) {
+    return {
+      error: 'Frontend QEVN_API_URL service binding is not configured. Ensure Vercel Root Directory is empty (./) so vercel.json binds backend.',
+      status: 503,
+    };
+  }
   const res = await fetch(backendUrl(endpoint), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -103,9 +109,13 @@ async function exchangeAuthRoute(endpoint: string, payload: Record<string, any>)
     const detail =
       typeof data?.detail === 'string'
         ? data.detail
-        : res.status >= 500
-          ? `Backend authentication error (HTTP ${res.status}). Check backend DATABASE_URL, JWT keys, and database migrations.`
-          : 'Authentication failed.';
+        : typeof data?.error === 'string'
+          ? data.error
+          : typeof data?.message === 'string'
+            ? data.message
+            : res.status >= 500
+              ? `Backend authentication error (HTTP ${res.status}). Check backend DATABASE_URL, JWT keys, and database migrations.`
+              : 'Authentication failed.';
     return { error: detail, status: res.status };
   }
   return {

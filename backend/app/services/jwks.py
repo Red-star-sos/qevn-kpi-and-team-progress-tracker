@@ -21,8 +21,22 @@ def _b64u(n: int) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
 
 
+def _normalize_pem(raw: str) -> str:
+    v = (raw or "").strip()
+    if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
+        v = v[1:-1].strip()
+    v = v.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\r\n", "\n")
+    # Handle single-line PEMs where newlines became spaces (e.g. copied from multi-line inputs)
+    m = re.match(r"^(-----BEGIN [A-Z0-9 ]+-----)\s+([A-Za-z0-9+/=\s]+?)\s+(-----END [A-Z0-9 ]+-----)$", v)
+    if m and "\n" not in m.group(2):
+        body = "".join(m.group(2).split())
+        lines = "\n".join(body[i : i + 64] for i in range(0, len(body), 64))
+        return f"{m.group(1)}\n{lines}\n{m.group(3)}\n"
+    return v
+
+
 def split_pems(blob: str) -> list[str]:
-    return _PEM_RE.findall((blob or "").replace("\\n", "\n"))
+    return _PEM_RE.findall(_normalize_pem(blob or ""))
 
 
 @lru_cache(maxsize=32)
@@ -43,9 +57,9 @@ def public_pem_from_private(private_pem: str) -> str:
 def signing_private_key() -> str | None:
     """Production signer secret. `JWT_PRIVATE_KEY` (preferred) or the legacy `JWT_SIGNING_PRIVATE_KEY`; never read from a mounted dev key in production."""
     for var in ("JWT_PRIVATE_KEY", "JWT_SIGNING_PRIVATE_KEY"):
-        v = os.getenv(var, "").strip()
+        v = _normalize_pem(os.getenv(var, ""))
         if v:
-            return v.replace("\\n", "\n")
+            return v
     return None
 
 

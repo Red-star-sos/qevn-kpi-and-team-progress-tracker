@@ -7,16 +7,29 @@ import jwt
 from fastapi import Depends, Header, HTTPException, Request
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
 from app.db_url import normalize_asyncpg_url
 from app.domain.rbac import Principal, UserCtx, allows, scopes_for
+from app.migrate import ensure_migrated_once
 from app.services.jwks import verification_keys
 
 _db_url, _db_connect_args = normalize_asyncpg_url()
-engine = create_async_engine(_db_url, connect_args=_db_connect_args, pool_pre_ping=True)
+_engine_kwargs = {"connect_args": _db_connect_args, "pool_pre_ping": True}
+if os.environ.get("VERCEL"):
+    _engine_kwargs["poolclass"] = NullPool
+engine = create_async_engine(_db_url, **_engine_kwargs)
 SessionLocal = async_sessionmaker(engine, expire_on_commit=False, autobegin=False)
 
 
 async def get_session() -> AsyncIterator[AsyncSession]:
+    if os.environ.get("VERCEL") and not os.environ.get("DATABASE_URL", "").strip():
+        raise HTTPException(503, "Backend DATABASE_URL environment variable is not configured.")
+    try:
+        await ensure_migrated_once()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(503, f"Database unavailable or migration failed ({type(exc).__name__}). Verify DATABASE_URL and PostgreSQL SSL/connectivity.") from None
     async with SessionLocal() as s:
         yield s
 
