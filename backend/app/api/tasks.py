@@ -1,10 +1,11 @@
 """Task lifecycle API. Database row locks + version checks serialize transitions, bulk assignment, and reviews."""
 from __future__ import annotations
+from datetime import datetime, timezone
 import hashlib
 import uuid
 import json
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import get_principal, get_session, idempotency_key, require_perm
@@ -26,7 +27,7 @@ async def _notify_users(
     actor_id: str,
     actor_name: str,
     priority: str | None = None,
-    due_at: str | None = None,
+    due_at: datetime | str | None = None,
 ) -> list[str]:
     """Persist deduplicated task notifications with human-readable assignment context."""
     sent_to: list[str] = []
@@ -62,6 +63,27 @@ async def _notify_users(
     return sent_to
 
 
+def _parse_due_at(v: object) -> datetime | None:
+    if v is None:
+        return None
+    if isinstance(v, datetime):
+        return v if v.tzinfo else v.replace(tzinfo=timezone.utc)
+    if isinstance(v, str):
+        s = v.strip()
+        if not s:
+            return None
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    return v  # type: ignore[return-value]
+
+
+def _blank_to_none(v: object) -> object:
+    if isinstance(v, str):
+        s = v.strip()
+        return s or None
+    return v
+
+
 class TaskBody(BaseModel):
     title: str = Field(min_length=1, max_length=240)
     description: str = Field(min_length=1)
@@ -70,7 +92,7 @@ class TaskBody(BaseModel):
     contributor_ids: list[str] = []
     kra_ids: list[str] = []
     kpi_ids: list[str] = []
-    due_at: str | None = None
+    due_at: datetime | None = None
     no_deadline_reason: str | None = None
     reviewer_id: str | None = None
     cycle_id: str | None = None
@@ -84,13 +106,16 @@ class TaskBody(BaseModel):
     recurrence: dict | None = None
     rating_required: bool = False
 
+    _norm_due = field_validator("due_at", mode="before")(_parse_due_at)
+    _norm_ids = field_validator("owner_id", "team_id", "reviewer_id", "cycle_id", "parent_task_id", mode="before")(_blank_to_none)
+
 
 class BulkTaskBody(BaseModel):
     title: str = Field(min_length=1, max_length=240)
     description: str = Field(min_length=1)
     user_ids: list[str] = []
     team_id: str | None = None
-    due_at: str | None = None
+    due_at: datetime | None = None
     no_deadline_reason: str | None = None
     reviewer_id: str | None = None
     cycle_id: str | None = None
@@ -101,6 +126,9 @@ class BulkTaskBody(BaseModel):
     acceptance_items: list[str] = []
     kra_ids: list[str] = []
     kpi_ids: list[str] = []
+
+    _norm_due = field_validator("due_at", mode="before")(_parse_due_at)
+    _norm_ids = field_validator("team_id", "reviewer_id", "cycle_id", mode="before")(_blank_to_none)
 
 
 class ActionBody(BaseModel):
@@ -123,8 +151,10 @@ class EvidenceBody(BaseModel):
 
 class ReassignBody(BaseModel):
     owner_id: str
-    due_at: str | None = None
+    due_at: datetime | None = None
     reason: str = Field(min_length=3)
+
+    _norm_due = field_validator("due_at", mode="before")(_parse_due_at)
 
 
 class ChecklistBody(BaseModel):
@@ -147,7 +177,7 @@ class TaskEditBody(BaseModel):
     row_version: int
     title: str | None = None
     description: str | None = None
-    due_at: str | None = None
+    due_at: datetime | None = None
     no_deadline_reason: str | None = None
     priority: str | None = None
     category: str | None = None
@@ -157,6 +187,9 @@ class TaskEditBody(BaseModel):
     reviewer_id: str | None = None
     cycle_id: str | None = None
     rating_required: bool | None = None
+
+    _norm_due = field_validator("due_at", mode="before")(_parse_due_at)
+    _norm_ids = field_validator("reviewer_id", "cycle_id", mode="before")(_blank_to_none)
 
 
 async def _userctx(s, uid):
@@ -448,7 +481,7 @@ async def create_task(b: TaskBody, key: str = Depends(idempotency_key), p=Depend
             if not link:
                 raise HTTPException(404, "KPI not found")
             await s.execute(text("INSERT INTO task_kpi_links(task_id,kra_id,kpi_id) VALUES (:t,:kr,:kp)"), {"t": r["id"], "kr": link["kra_id"], "kp": kid})
-        await s.execute(text("INSERT INTO task_events(task_id,actor_id,type,to_status,payload) VALUES (:id,:u,'created',:st,CAST(:p AS jsonb))"), {"id": r["id"], "u": p.user.user_id, "st": initial_status, "p": json.dumps({"owner": b.owner_id, "due_at": b.due_at})})
+        await s.execute(text("INSERT INTO task_events(task_id,actor_id,type,to_status,payload) VALUES (:id,:u,'created',:st,CAST(:p AS jsonb))"), {"id": r["id"], "u": p.user.user_id, "st": initial_status, "p": json.dumps({"owner": b.owner_id, "due_at": b.due_at}, default=str)})
         await s.execute(text("INSERT INTO audit_logs(org_id,actor_id,action,entity_type,entity_id,after) VALUES (:o,:u,'task.created','task',:id,CAST(:p AS jsonb))"), {"o": p.user.org_id, "u": p.user.user_id, "id": str(r["id"]), "p": json.dumps(b.model_dump(), default=str)})
         notified_ids: list[str] = []
         if not b.as_draft:
