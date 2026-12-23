@@ -90,6 +90,19 @@ async def auth_env(monkeypatch, tmp_path):
     monkeypatch.delenv("GOOGLE_CLIENT_ID", raising=False)
     monkeypatch.delenv("GOOGLE_CLIENT_SECRET", raising=False)
 
+    fails: dict[str, int] = {}
+
+    async def _count(keys):
+        return max([fails.get(k, 0) for k in keys] or [0])
+
+    async def _record(keys):
+        for k in keys:
+            fails[k] = fails.get(k, 0) + 1
+
+    from app.api import auth as auth_mod
+    monkeypatch.setattr(auth_mod, "_signup_failures", _count)
+    monkeypatch.setattr(auth_mod, "_signup_record_failure", _record)
+
     eng = create_async_engine(URL, poolclass=NullPool)
     mk = async_sessionmaker(eng, expire_on_commit=False, autobegin=False)
     monkeypatch.setattr(deps, "engine", eng)
@@ -114,8 +127,8 @@ async def test_signup_join_org_and_password_login(auth_env):
             "name": "Neha Kapoor",
             "email": email,
             "password": "StrongPassword!123",
-            "role_title": "Product Analyst",
-            "workspace_mode": "join",
+            "confirm_password": "StrongPassword!123",
+            "passcode": "002",
             "org_id": org_id,
         },
     )
@@ -129,13 +142,14 @@ async def test_signup_join_org_and_password_login(auth_env):
     assert me["user"]["name"] == "Neha Kapoor"
     assert me["user"]["auth_provider"] == "email"
     assert me["user"]["has_password"] is True
-    assert "Employee" in me["user"]["roles"]
+    assert "Developer" in me["user"]["roles"]
+    assert me["user"]["primary_role"] == "developer"
 
     # Duplicate email fails with 409
     st_dup, _ = await _asgi_json(
         "POST",
         "/auth/signup",
-        body={"name": "Neha Dup", "email": email, "password": "StrongPassword!123", "org_id": org_id},
+        body={"name": "Neha Dup", "email": email, "password": "StrongPassword!123", "confirm_password": "StrongPassword!123", "passcode": "002", "org_id": org_id},
     )
     assert st_dup == 409
 
@@ -160,37 +174,43 @@ async def test_signup_join_org_and_password_login(auth_env):
     assert st_new_pw == 200
 
 
-async def test_signup_create_new_workspace_grants_super_admin(auth_env):
-    st, su = await _asgi_json(
-        "POST",
-        "/auth/signup",
-        body={
-            "name": "Founder Priya",
-            "email": f"founder-{uuid.uuid4().hex[:6]}@acme.io",
-            "password": "FounderPassword!99",
-            "workspace_mode": "create",
-            "org_name": "Acme People Ops",
-        },
-    )
-    assert st == 201
-    assert su["user"]["org_name"] == "Acme People Ops"
+async def test_signup_admin_passcode_grants_super_admin_once(auth_env):
+    _, org_id, _ = auth_env
+    base = {"password": "FounderPassword!99", "confirm_password": "FounderPassword!99", "passcode": "001", "org_id": org_id}
+    st, su = await _asgi_json("POST", "/auth/signup", body={**base, "name": "Founder Priya", "email": f"founder-{uuid.uuid4().hex[:6]}@acme.io"})
+    assert st == 201, su
+    assert su["detected_role"] == "admin" and su["dashboard_route"] == "/admin-dashboard"
 
     st_me, me = await _asgi_json("GET", "/me", token=su["token"])
     assert st_me == 200
     assert "Super Admin" in me["user"]["roles"]
+    assert me["user"]["primary_role"] == "admin"
+
+    # single-use admin passcode is now locked
+    st2, _ = await _asgi_json("POST", "/auth/signup", body={**base, "name": "Second Admin", "email": f"second-{uuid.uuid4().hex[:6]}@acme.io"})
+    assert st2 == 403
 
 
 async def test_google_user_provisioning_and_prod_guard(auth_env):
     eng, _, monkeypatch = auth_env
     email = f"guser-{uuid.uuid4().hex[:6]}@gmail.com"
 
-    # First Google sign-in creates active PostgreSQL user with google_sub and avatar_url
+    # A NEW Google identity cannot join the shared workspace without a registration passcode
+    st0, g0 = await _asgi_json("POST", "/auth/google", body={"dev_google": True, "name": "Dev Google User", "email": email})
+    assert st0 == 403 and g0["detail"]["code"] == "PASSCODE_REQUIRED"
+    st0b, _ = await _asgi_json("POST", "/auth/google", body={"dev_google": True, "name": "Dev Google User", "email": email, "passcode": "not-a-code"})
+    assert st0b == 403
+    async with eng.begin() as c:
+        assert (await c.execute(text("SELECT count(*) FROM users WHERE lower(email)=:e"), {"e": email})).scalar() == 0
+
+    # With the developer passcode the first Google sign-in creates an active PostgreSQL user with google_sub and avatar_url
     st1, g1 = await _asgi_json(
         "POST",
         "/auth/google",
-        body={"dev_google": True, "name": "Dev Google User", "email": email, "avatar_url": "https://example.com/avatar.png"},
+        body={"dev_google": True, "name": "Dev Google User", "email": email, "avatar_url": "https://example.com/avatar.png", "passcode": "002"},
     )
     assert st1 == 200
+    assert g1["user"]["primary_role"] == "developer" and g1["user"]["dashboard_route"] == "/developer-dashboard"
     assert g1["user"]["avatar_url"] == "https://example.com/avatar.png"
 
     st_me, me = await _asgi_json("GET", "/me", token=g1["token"])

@@ -15,8 +15,10 @@ import MyReportsView from '../components/views/MyReportsView';
 import PeopleOrgView from '../components/views/PeopleOrgView';
 import PerformanceCyclesView from '../components/views/PerformanceCyclesView';
 import ReportsAuditView from '../components/views/ReportsAuditView';
+import SystemSettingsView from '../components/views/SystemSettingsView';
 import ReviewInboxView from '../components/views/ReviewInboxView';
 import RoleLibraryView from '../components/views/RoleLibraryView';
+import PasscodeGate from '../components/PasscodeGate';
 import TasksView from '../components/views/TasksView';
 import TeamCollabView from '../components/views/TeamCollabView';
 import TeamWorkspaceView from '../components/views/TeamWorkspaceView';
@@ -34,6 +36,9 @@ type NavItem = {
 
 const NAV_ITEMS: NavItem[] = [
   { label: 'My Dashboard', shortLabel: 'Home', slug: 'my-dashboard', subtitle: 'A clear view of what matters today.', group: 'personal', allowed: () => true },
+  { label: 'Admin Dashboard', shortLabel: 'Home', slug: 'admin-dashboard', subtitle: 'Org-wide delivery, attendance, and attention items.', group: 'personal', allowed: () => true },
+  { label: 'Developer Dashboard', shortLabel: 'Home', slug: 'developer-dashboard', subtitle: 'Your timer, tasks, projects, and activity.', group: 'personal', allowed: () => true },
+  { label: 'Intern Dashboard', shortLabel: 'Home', slug: 'intern-dashboard', subtitle: 'Your timer, tasks, projects, and progress.', group: 'personal', allowed: () => true },
   { label: 'My Tasks', shortLabel: 'Tasks', slug: 'my-tasks', subtitle: 'Owned deliverables, checklists, evidence, and daily EOD.', group: 'personal', allowed: (me) => hasPerm(me, 'tasks', 'view') },
   { label: 'My Goals', shortLabel: 'Goals', slug: 'my-goals', subtitle: 'Assigned KRAs, KPI targets, approved actuals, and projections.', group: 'personal', allowed: (me) => hasPerm(me, 'goals', 'view') },
   { label: 'My Attendance', shortLabel: 'Time', slug: 'my-attendance', subtitle: 'Server-authoritative 6-hour net timer, timeline, and corrections.', group: 'personal', allowed: (me) => hasPerm(me, 'attendance', 'view') },
@@ -103,7 +108,39 @@ const NAV_ITEMS: NavItem[] = [
     group: 'manage',
     allowed: (me) => hasPerm(me, 'org', 'edit', ['org_wide']),
   },
+  {
+    label: 'System Settings',
+    shortLabel: 'Settings',
+    slug: 'system-settings',
+    subtitle: 'Workspace settings and role registration passcodes.',
+    group: 'manage',
+    allowed: (me) => hasPerm(me, 'org', 'edit', ['org_wide']),
+  },
 ];
+
+type PrimaryRole = 'admin' | 'developer' | 'intern';
+const ROLE_SLUGS: Record<PrimaryRole, string[]> = {
+  admin: ['admin-dashboard', 'people-organization', 'team-workspace', 'attendance-administration', 'my-tasks', 'team-collab', 'review-inbox', 'role-library', 'performance-cycles', 'reports-audit', 'plan-billing', 'system-settings'],
+  developer: ['developer-dashboard', 'my-tasks', 'team-collab', 'my-goals', 'my-attendance', 'my-reports'],
+  intern: ['intern-dashboard', 'my-tasks', 'team-collab', 'my-attendance', 'my-goals', 'my-reports'],
+};
+const ROLE_LABELS: Record<PrimaryRole, Record<string, string>> = {
+  admin: { 'my-tasks': 'Projects & Tasks', 'team-workspace': 'Manage Team' },
+  developer: { 'team-collab': 'Assigned Projects' },
+  intern: { 'team-collab': 'Assigned Projects' },
+};
+
+function primaryRoleOf(me: MeResponse | null): PrimaryRole {
+  const r = me?.user?.primary_role;
+  return r === 'admin' || r === 'intern' ? r : 'developer';
+}
+function navAllowed(item: NavItem, me: MeResponse | null): boolean {
+  if (!me) return false;
+  return ROLE_SLUGS[primaryRoleOf(me)].includes(item.slug) && item.allowed(me);
+}
+function homeOf(me: MeResponse | null): string {
+  return me?.user?.dashboard_route || '/my-dashboard';
+}
 
 export default function WorkspaceSectionPage() {
   const params = useParams<{ section: string }>();
@@ -133,6 +170,7 @@ export default function WorkspaceSectionPage() {
   const [ghHandleInput, setGhHandleInput] = useState('');
 
   const [authErr, setAuthErr] = useState('');
+  const [needPasscode, setNeedPasscode] = useState(false);
   const [loadingSession, setLoadingSession] = useState(true);
   const [now, setNow] = useState(new Date());
 
@@ -220,6 +258,11 @@ export default function WorkspaceSectionPage() {
           await refreshNotifications();
         } catch (e: any) {
           setMe(null);
+          if (e?.code === 'PASSCODE_REQUIRED') {
+            // Verified Google / GitHub / OTP identity with no QEVN account yet: ask for the registration passcode.
+            setNeedPasscode(true);
+            return;
+          }
           setAuthErr(e.message || 'Session expired or invalid. Please sign in again.');
           await fetch('/api/session', { method: 'DELETE' }).catch(() => {});
           setSession((prev) => ({ ...prev, connected: false }));
@@ -261,6 +304,13 @@ export default function WorkspaceSectionPage() {
       window.removeEventListener('keydown', onKey);
     };
   }, []);
+
+  // Legacy /my-dashboard → the signed-in user's role dashboard
+  useEffect(() => {
+    if (me && slug === 'my-dashboard' && me.user.dashboard_route && me.user.dashboard_route !== '/my-dashboard') {
+      router.replace(me.user.dashboard_route);
+    }
+  }, [me, slug, router]);
 
   // Remember non-sensitive last session & active route for resume on return/re-login
   useEffect(() => {
@@ -378,6 +428,7 @@ export default function WorkspaceSectionPage() {
     await fetch('/api/auth/sign-out', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).catch(() => {});
     await fetch('/api/session', { method: 'DELETE' }).catch(() => {});
     setMe(null);
+    setNeedPasscode(false);
     setNotifications([]);
     setReviewCount(0);
     setNotifOpen(false);
@@ -446,6 +497,10 @@ export default function WorkspaceSectionPage() {
     );
   }
 
+  if (!loadingSession && !me && needPasscode) {
+    return <PasscodeGate onDone={(route) => { window.location.replace(route); }} onSignOut={disconnect} />;
+  }
+
   // Dedicated Stitch Login / Signup Canvas when unauthenticated
   if (!loadingSession && !me) {
     return (
@@ -457,12 +512,15 @@ export default function WorkspaceSectionPage() {
     );
   }
 
-  const visibleNav = me ? NAV_ITEMS.filter((item) => item.allowed(me)) : NAV_ITEMS.filter((item) => item.group === 'personal');
+  const role = primaryRoleOf(me);
+  const home = homeOf(me);
+  const labelOf = (item: NavItem) => ROLE_LABELS[role][item.slug] || item.label;
+  const visibleNav = me ? NAV_ITEMS.filter((item) => navAllowed(item, me)) : [];
   const personalNav = visibleNav.filter((x) => x.group === 'personal');
   const manageNav = visibleNav.filter((x) => x.group === 'manage');
   const unreadCount = notifications.filter((n) => !n.read_at).length;
   const userTz = me?.user?.timezone || undefined;
-  const isAllowed = me ? activeRoute.allowed(me) : false;
+  const isAllowed = me ? navAllowed(activeRoute, me) : false;
   const firstName = me?.user?.name ? me.user.name.split(' ')[0] : '';
 
   return (
@@ -474,7 +532,7 @@ export default function WorkspaceSectionPage() {
       />
       <aside className={`sidebar ${mobileMenuOpen ? 'mobile-open' : ''}`}>
         <div className="sidebar-brand-row">
-          <Link href="/my-dashboard" style={{ textDecoration: 'none' }} onClick={() => setMobileMenuOpen(false)}>
+          <Link href={home} style={{ textDecoration: 'none' }} onClick={() => setMobileMenuOpen(false)}>
             <QevnBrand variant="sidebar" />
           </Link>
           <button
@@ -498,7 +556,7 @@ export default function WorkspaceSectionPage() {
             <Link key={item.slug} href={`/${item.slug}`} className={slug === item.slug ? 'active' : ''} onClick={() => setMobileMenuOpen(false)}>
               <span className="nav-left">
                 <NavIcon slug={item.slug} />
-                <span>{item.label.replace(/^My /, '')}</span>
+                <span>{labelOf(item).replace(/^My /, '')}</span>
               </span>
             </Link>
           ))}
@@ -512,7 +570,7 @@ export default function WorkspaceSectionPage() {
                 <Link key={item.slug} href={`/${item.slug}`} className={slug === item.slug ? 'active' : ''} onClick={() => setMobileMenuOpen(false)}>
                   <span className="nav-left">
                     <NavIcon slug={item.slug} />
-                    <span>{item.label.replace(' & Responsibility Library', '').replace(' Administration', ' Admin').replace(' & Organization', '').replace('Performance ', '').replace(' Workspace', '').replace(' Inbox', 's')}</span>
+                    <span>{labelOf(item).replace(' & Responsibility Library', '').replace(' Administration', ' Admin').replace(' & Organization', '').replace('Performance ', '').replace(' Workspace', '').replace(' Inbox', 's')}</span>
                   </span>
                   {item.slug === 'review-inbox' && reviewCount > 0 && (
                     <span className="nav-count" aria-label={`${reviewCount} items pending review`}>{reviewCount}</span>
@@ -558,7 +616,7 @@ export default function WorkspaceSectionPage() {
             </button>
             <span style={{ whiteSpace: 'nowrap' }}>QEVN OS</span>
             <span aria-hidden="true">/</span>
-            <strong>{activeRoute.label}</strong>
+            <strong>{labelOf(activeRoute)}</strong>
             {me && (
               <button
                 type="button"
@@ -588,20 +646,24 @@ export default function WorkspaceSectionPage() {
               </select>
             )}
 
-            {me && topAtt && (
-              <div className="top-timer-pill" title="Live server-authoritative workday timer">
-                <span className={`live-dot ${topAtt.state === 'working' || topAtt.state === 'target_met' ? 'active' : 'paused'}`} />
-                <span>
-                  {fmtSeconds((topAtt.net_seconds || 0) + (topAtt.state === 'working' || topAtt.state === 'target_met' ? topTick : 0))}
-                  <span className="timer-target-label" style={{ color: 'var(--muted)' }}> / {Math.round((topAtt.target_seconds || 21600) / 3600)}h</span>
-                </span>
-                {topAtt.state === 'working' || topAtt.state === 'target_met' ? (
-                  <button type="button" className="top-timer-btn" onClick={() => setTopBreakOpen(true)}>Take Break</button>
-                ) : (
-                  <Link href="/my-attendance" className="top-timer-btn" style={{ textDecoration: 'none' }}>Timer</Link>
-                )}
-              </div>
-            )}
+            {me && topAtt && (() => {
+              const running = topAtt.current_segment_kind === 'work';      // an open work segment — false once the target is met (unless overtime)
+              return (
+                <div className="top-timer-pill" title="Live server-authoritative workday timer">
+                  <span className={`live-dot ${running ? 'active' : 'paused'}`} />
+                  <span>
+                    {fmtSeconds((topAtt.net_seconds || 0) + (running ? topTick : 0))}
+                    <span className="timer-target-label" style={{ color: 'var(--muted)' }}> / {Math.round((topAtt.target_seconds || 21600) / 3600)}h</span>
+                    {topAtt.state === 'target_met' && !running && <span className="pill" style={{ marginLeft: 6 }}>Target met</span>}
+                  </span>
+                  {running ? (
+                    <button type="button" className="top-timer-btn" onClick={() => setTopBreakOpen(true)}>Take Break</button>
+                  ) : (
+                    <Link href="/my-attendance" className="top-timer-btn" style={{ textDecoration: 'none' }}>Timer</Link>
+                  )}
+                </div>
+              );
+            })()}
 
             <button
               type="button"
@@ -737,11 +799,11 @@ export default function WorkspaceSectionPage() {
                 {now.toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric', timeZone: userTz }).toUpperCase()}
               </div>
               <h1>
-                {slug === 'my-dashboard'
+                {slug.endsWith('-dashboard')
                   ? me
                     ? `Good day${firstName ? `, ${firstName}` : ''}`
                     : 'Welcome to Qevn'
-                  : activeRoute.label}
+                  : labelOf(activeRoute)}
               </h1>
               <p>{activeRoute.subtitle}</p>
             </div>
@@ -770,12 +832,16 @@ export default function WorkspaceSectionPage() {
             <section className="panel">
               <div className="empty">
                 <b>403 — Access Restricted</b>
-                <small>Your current role grants ({me.user.roles?.join(', ') || 'none'}) do not permit access to {activeRoute.label}.</small>
-                <Link href="/my-dashboard" className="primary smallbtn" style={{ marginTop: 8 }}>Return to Dashboard</Link>
+                <small>Your current role grants ({me.user.roles?.join(', ') || 'none'}) do not permit access to {labelOf(activeRoute)}.</small>
+                <Link href={home} className="primary smallbtn" style={{ marginTop: 8 }}>Return to Dashboard</Link>
               </div>
             </section>
           ) : (
             <>
+              {slug === 'system-settings' && <SystemSettingsView me={me} />}
+              {slug === 'admin-dashboard' && <DashboardView variant="admin" me={me} notifications={notifications} onRefreshShell={refreshNotifications} />}
+              {slug === 'developer-dashboard' && <DashboardView variant="developer" me={me} notifications={notifications} onRefreshShell={refreshNotifications} />}
+              {slug === 'intern-dashboard' && <DashboardView variant="intern" me={me} notifications={notifications} onRefreshShell={refreshNotifications} />}
               {slug === 'my-dashboard' && <DashboardView me={me} notifications={notifications} onRefreshShell={refreshNotifications} />}
               {slug === 'my-tasks' && <TasksView me={me} />}
               {slug === 'my-goals' && <GoalsView me={me} />}
@@ -802,11 +868,7 @@ export default function WorkspaceSectionPage() {
       {/* Mobile 4-Tab Bottom Navigation Bar (Stitch) */}
       {me && (
         <nav aria-label="Mobile navigation" className="mobile-nav">
-          {[
-            NAV_ITEMS[0],
-            NAV_ITEMS[1],
-            NAV_ITEMS[4],
-          ].map((item) => (
+          {visibleNav.slice(0, 3).map((item) => (
             <Link key={item.slug} href={`/${item.slug}`} className={slug === item.slug ? 'active' : ''}>
               <NavIcon slug={item.slug} />
               <span>{item.shortLabel}</span>
@@ -852,7 +914,7 @@ export default function WorkspaceSectionPage() {
             </div>
             <div style={{ maxHeight: 320, overflowY: 'auto', padding: '6px 0' }}>
               {visibleNav
-                .filter((item) => !cmdkQuery.trim() || item.label.toLowerCase().includes(cmdkQuery.toLowerCase()) || item.slug.includes(cmdkQuery.toLowerCase()))
+                .filter((item) => !cmdkQuery.trim() || labelOf(item).toLowerCase().includes(cmdkQuery.toLowerCase()) || item.slug.includes(cmdkQuery.toLowerCase()))
                 .map((item) => (
                   <button
                     key={item.slug}
@@ -860,7 +922,7 @@ export default function WorkspaceSectionPage() {
                     className="cmdk-item"
                     onClick={() => { setCmdkOpen(false); router.push(`/${item.slug}`); }}
                   >
-                    <span>{item.label}</span>
+                    <span>{labelOf(item)}</span>
                     <span className="mono" style={{ fontSize: 11, color: 'var(--muted)' }}>/{item.slug}</span>
                   </button>
                 ))}

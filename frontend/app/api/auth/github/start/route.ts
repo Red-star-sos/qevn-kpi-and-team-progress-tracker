@@ -1,9 +1,8 @@
 import crypto from 'node:crypto';
-import { cookies } from 'next/headers';
 import { NextRequest, NextResponse } from 'next/server';
 import { backendUrl } from '../../../../lib/backend-url';
+import { resolveServerBearerToken } from '../../../../lib/server-token';
 
-const SESSION_COOKIE = 'qevn_session';
 const STATE_COOKIE = 'qevn_github_state';
 
 function publicOrigin(request: NextRequest) {
@@ -25,8 +24,7 @@ export async function GET(request: NextRequest) {
   const stateToken = crypto.randomBytes(24).toString('hex');
 
   if (intent === 'connect') {
-    const jar = await cookies();
-    const token = jar.get(SESSION_COOKIE)?.value;
+    const token = await resolveServerBearerToken(request.headers);
     if (!token) {
       return NextResponse.redirect(`${origin}/login?error=Sign+in+first+to+connect+GitHub`);
     }
@@ -39,7 +37,7 @@ export async function GET(request: NextRequest) {
       return NextResponse.redirect(`${origin}/profile?error=github_oauth_not_configured`);
     }
     const data = await backendRes.json();
-    const authUrl = data?.url || data?.authorization_url;
+    const authUrl = data?.authorize_url || data?.url || data?.authorization_url;
     if (!authUrl) {
       return NextResponse.redirect(`${origin}/profile?error=github_oauth_start_failed`);
     }

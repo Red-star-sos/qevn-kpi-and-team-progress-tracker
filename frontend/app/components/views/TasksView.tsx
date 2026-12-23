@@ -3,7 +3,9 @@ import { useEffect, useMemo, useState } from 'react';
 import { apiFetch, fmtDate, fmtDateTime, hasPerm, statusLabel } from '../../lib/api';
 import type { MeResponse, TaskItem } from '../../lib/types';
 import TaskCreateModal from '../TaskCreateModal';
+import { EodUpdateCard } from '../EodActivity';
 import TaskDetailModal from '../TaskDetailModal';
+import ConfirmDialog from '../ConfirmDialog';
 
 type Props = { me: MeResponse | null };
 
@@ -16,6 +18,7 @@ const BOARD_COLS = [
 ];
 
 export default function TasksView({ me }: Props) {
+  const [ask, setAsk] = useState<null | { title: string; message?: string; confirmLabel?: string; danger?: boolean; reasonLabel?: string; reasonRequired?: boolean; run: (reason: string) => void | Promise<void> }>(null);
   const [view, setView] = useState<'list' | 'board' | 'calendar' | 'eod'>('list');
   const isAdmin = me?.user?.role_keys?.includes('admin') || me?.user?.role_keys?.includes('hr') || me?.user?.role_keys?.includes('manager');
   const [scope, setScope] = useState<'mine' | 'team' | 'all'>(isAdmin ? 'all' : 'mine');
@@ -35,12 +38,6 @@ export default function TasksView({ me }: Props) {
   const [err, setErr] = useState('');
   const [notice, setNotice] = useState('');
 
-  // EOD form
-  const [eodDate, setEodDate] = useState(new Date().toISOString().slice(0, 10));
-  const [eodAcc, setEodAcc] = useState('');
-  const [eodBlock, setEodBlock] = useState('');
-  const [eodNext, setEodNext] = useState('');
-  const [eodSummary, setEodSummary] = useState('');
 
   const tz = me?.user?.timezone;
 
@@ -97,9 +94,12 @@ export default function TasksView({ me }: Props) {
     }
   }, []);
 
-  async function saveCurrentView() {
-    const name = window.prompt('Name this saved task view:');
-    if (!name || !name.trim()) return;
+  function saveCurrentView() {
+    setAsk({ title: 'Save this view', reasonLabel: 'Name this saved task view', reasonRequired: true, confirmLabel: 'Save view', run: (n) => doSaveView(n) });
+  }
+
+  async function doSaveView(name: string) {
+    if (!name.trim()) return;
     try {
       await apiFetch('/daily/saved-views', {
         method: 'POST',
@@ -126,29 +126,9 @@ export default function TasksView({ me }: Props) {
     load();
   }
 
-  async function submitEod(e: React.FormEvent) {
-    e.preventDefault();
-    setErr('');
-    try {
-      await apiFetch('/daily/eod', {
-        method: 'POST',
-        body: {
-          workday: eodDate,
-          accomplishments: eodAcc.split('\n').map((x) => x.trim()).filter(Boolean),
-          blockers: eodBlock.split('\n').map((x) => x.trim()).filter(Boolean),
-          next_priorities: eodNext.split('\n').map((x) => x.trim()).filter(Boolean),
-          summary: eodSummary.trim() || null,
-        },
-      });
-      setNotice('End-of-day update saved.');
-      load();
-    } catch (e: any) {
-      setErr(e.message);
-    }
-  }
-
+  const [calMonth, setCalMonth] = useState(() => { const n = new Date(); return new Date(n.getFullYear(), n.getMonth(), 1); });
   const calendarDays = useMemo(() => {
-    const base = new Date();
+    const base = calMonth;
     const year = base.getFullYear();
     const month = base.getMonth();
     const first = new Date(year, month, 1);
@@ -161,7 +141,7 @@ export default function TasksView({ me }: Props) {
       cells.push({ day: d, iso });
     }
     return cells;
-  }, []);
+  }, [calMonth]);
 
   const canCreate = hasPerm(me, 'tasks', 'create');
   const canBulk = hasPerm(me, 'tasks', 'assign');
@@ -169,11 +149,12 @@ export default function TasksView({ me }: Props) {
 
   return (
     <>
+      {ask && <ConfirmDialog title={ask.title} message={ask.message} confirmLabel={ask.confirmLabel} danger={ask.danger} reasonLabel={ask.reasonLabel} reasonRequired={ask.reasonRequired} onCancel={() => setAsk(null)} onConfirm={async (r) => { const a = ask; setAsk(null); await a.run(r); }} />}
       <div className="tabs">
         <button className={`tab ${view === 'list' ? 'active' : ''}`} onClick={() => setView('list')}>List View</button>
         <button className={`tab ${view === 'board' ? 'active' : ''}`} onClick={() => setView('board')}>Status Board</button>
         <button className={`tab ${view === 'calendar' ? 'active' : ''}`} onClick={() => setView('calendar')}>Due Calendar</button>
-        <button className={`tab ${view === 'eod' ? 'active' : ''}`} onClick={() => setView('eod')}>Daily EOD Update</button>
+        <button className={`tab ${view === 'eod' ? 'active' : ''}`} onClick={() => setView('eod')}>Daily Activity Update</button>
       </div>
 
       {err && <div className="errorbox" role="alert"><span>{err}</span><button onClick={() => setErr('')}>×</button></div>}
@@ -346,6 +327,15 @@ export default function TasksView({ me }: Props) {
               })}
             </div>
           ) : (
+            <>
+            <div className="btn-row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
+              <button type="button" className="secondary smallbtn" onClick={() => setCalMonth((m) => new Date(m.getFullYear(), m.getMonth() - 1, 1))} aria-label="Previous month">← Prev</button>
+              <strong>{calMonth.toLocaleString(undefined, { month: 'long', year: 'numeric' })}</strong>
+              <span className="btn-row">
+                <button type="button" className="secondary smallbtn" onClick={() => { const n = new Date(); setCalMonth(new Date(n.getFullYear(), n.getMonth(), 1)); }}>Today</button>
+                <button type="button" className="secondary smallbtn" onClick={() => setCalMonth((m) => new Date(m.getFullYear(), m.getMonth() + 1, 1))} aria-label="Next month">Next →</button>
+              </span>
+            </div>
             <div className="cal-grid">
               {['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map((d) => (
                 <div key={d} style={{ fontSize: 11, fontWeight: 700, color: 'var(--muted)', padding: '4px 6px' }}>{d}</div>
@@ -364,21 +354,12 @@ export default function TasksView({ me }: Props) {
                 );
               })}
             </div>
+            </>
           )}
         </section>
       ) : (
         <div className="grid-2">
-          <section className="panel">
-            <div className="panelhead"><div><h2>Submit End-of-Day Update</h2><p>Share accomplishments, blockers, and next-day priorities</p></div></div>
-            <form className="formgrid" onSubmit={submitEod}>
-              <label className="full">Workday<input type="date" value={eodDate} onChange={(e) => setEodDate(e.target.value)} required /></label>
-              <label className="full">Accomplishments (one per line)<textarea value={eodAcc} onChange={(e) => setEodAcc(e.target.value)} placeholder="Completed customer interview synthesis..." /></label>
-              <label className="full">Blockers (one per line)<textarea value={eodBlock} onChange={(e) => setEodBlock(e.target.value)} placeholder="Any dependencies or risks..." /></label>
-              <label className="full">Next-day priorities (one per line)<textarea value={eodNext} onChange={(e) => setEodNext(e.target.value)} placeholder="Submit brief for review..." /></label>
-              <label className="full">Summary note<input value={eodSummary} onChange={(e) => setEodSummary(e.target.value)} /></label>
-              <button className="primary">Save EOD Update</button>
-            </form>
-          </section>
+          <EodUpdateCard onSubmitted={load} />
           <section className="panel">
             <div className="panelhead"><div><h2>Recent EOD Updates</h2><p>Your submitted daily summaries</p></div></div>
             {eodList.length === 0 ? (

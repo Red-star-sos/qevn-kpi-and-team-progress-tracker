@@ -2,11 +2,16 @@
 import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import { apiFetch, fmtDateTime, hasPerm, statusLabel } from '../../lib/api';
+import Skeleton from '../Skeleton';
 import type { MeResponse, OrgInviteItem } from '../../lib/types';
+import ConfirmDialog from '../ConfirmDialog';
+import Employee360 from '../Employee360';
+import InformMailModal from '../InformMailModal';
 
 type Props = { me: MeResponse | null };
 
 export default function PeopleOrgView({ me }: Props) {
+  const [firstLoad, setFirstLoad] = useState(true);
   const [tab, setTab] = useState<'people' | 'invites' | 'structure' | 'calendar'>('people');
   const [org, setOrg] = useState<any>(null);
   const [roles, setRoles] = useState<any[]>([]);
@@ -56,6 +61,8 @@ export default function PeopleOrgView({ me }: Props) {
   const [secRevId, setSecRevId] = useState('');
   const [secRevKind, setSecRevKind] = useState('secondary_reviewer');
   const [privNote, setPrivNote] = useState('');
+  const [mailTo, setMailTo] = useState<{ name: string; email: string } | null>(null);
+  const [confirmAct, setConfirmAct] = useState<{ title: string; message: string; label: string; run: () => Promise<void> } | null>(null);
   const [privNotes, setPrivNotes] = useState<any[]>([]);
 
   // Dept / Team / Calendar forms
@@ -136,7 +143,8 @@ export default function PeopleOrgView({ me }: Props) {
   }
 
   useEffect(() => {
-    load();
+    if (!me) return;
+    Promise.resolve(load()).finally(() => setFirstLoad(false));
   }, [me?.user?.user_id]);
 
   async function openPerson(uid: string) {
@@ -221,9 +229,14 @@ export default function PeopleOrgView({ me }: Props) {
     }
   }
 
-  async function changePersonStatus(action: 'activate' | 'deactivate' | 'archive') {
+  function changePersonStatus(action: 'activate' | 'deactivate' | 'archive') {
     if (!selectedPerson) return;
-    if (action !== 'activate' && !window.confirm(`Are you sure you want to ${action} ${selectedPerson.person.name}?`)) return;
+    if (action === 'activate') { void doChangeStatus(action); return; }
+    setConfirmAct({ title: `${action === 'archive' ? 'Archive' : 'Deactivate'} ${selectedPerson.person.name}?`, message: `Are you sure you want to ${action} this account?`, label: action === 'archive' ? 'Archive' : 'Deactivate', run: () => doChangeStatus(action) });
+  }
+
+  async function doChangeStatus(action: 'activate' | 'deactivate' | 'archive') {
+    if (!selectedPerson) return;
     setBusy(true);
     setErr('');
     try {
@@ -261,8 +274,13 @@ export default function PeopleOrgView({ me }: Props) {
     }
   }
 
-  async function revokeRole(assignmentId: string) {
-    if (!selectedPerson || !window.confirm('Revoke this role from user?')) return;
+  function revokeRole(assignmentId: string) {
+    if (!selectedPerson) return;
+    setConfirmAct({ title: 'Revoke role?', message: 'The user loses this role immediately.', label: 'Revoke', run: () => doRevokeRole(assignmentId) });
+  }
+
+  async function doRevokeRole(assignmentId: string) {
+    if (!selectedPerson) return;
     setBusy(true);
     setErr('');
     try {
@@ -295,19 +313,27 @@ export default function PeopleOrgView({ me }: Props) {
 
   async function removeReviewer(rid: string, kind: string) {
     if (!selectedPerson) return;
-    await apiFetch(`/admin/people/${selectedPerson.person.id}/reviewers/${rid}/${kind}`, { method: 'DELETE' });
-    await openPerson(selectedPerson.person.id);
+    try {
+      await apiFetch(`/admin/people/${selectedPerson.person.id}/reviewers/${rid}/${kind}`, { method: 'DELETE' });
+      await openPerson(selectedPerson.person.id);
+    } catch (e: any) {
+      setErr(e.message || 'Could not remove reviewer.');
+    }
   }
 
   async function addPrivNote(e: React.FormEvent) {
     e.preventDefault();
     if (!selectedPerson || !privNote.trim()) return;
-    await apiFetch('/daily/manager-notes', {
-      method: 'POST',
-      body: { subject_user_id: selectedPerson.person.id, body: privNote.trim() },
-    });
-    setPrivNote('');
-    await openPerson(selectedPerson.person.id);
+    try {
+      await apiFetch('/daily/manager-notes', {
+        method: 'POST',
+        body: { subject_user_id: selectedPerson.person.id, body: privNote.trim() },
+      });
+      setPrivNote('');
+      await openPerson(selectedPerson.person.id);
+    } catch (e: any) {
+      setErr(e.message || 'Could not save note.');
+    }
   }
 
   async function createDept(e: React.FormEvent) {
@@ -362,8 +388,12 @@ export default function PeopleOrgView({ me }: Props) {
   }
 
   async function removeCalDay(day: string) {
-    await apiFetch(`/admin/calendar-days/${day}`, { method: 'DELETE' });
-    load();
+    try {
+      await apiFetch(`/admin/calendar-days/${day}`, { method: 'DELETE' });
+      load();
+    } catch (e: any) {
+      setErr(e.message || 'Could not remove calendar day.');
+    }
   }
 
   const peopleList = (org?.people || []).filter((p: any) => {
@@ -378,6 +408,7 @@ export default function PeopleOrgView({ me }: Props) {
 
   const canCreateOrg = hasPerm(me, 'org', 'create', ['org_wide']);
 
+  if (firstLoad) return <Skeleton rows={5} label="Loading" />;
   return (
     <>
       <div className="tabs">
@@ -445,7 +476,7 @@ export default function PeopleOrgView({ me }: Props) {
           </div>
           <div className="tablewrap">
             <table>
-              <thead><tr><th>Name</th><th>Role Title / Type</th><th>Department / Team</th><th>Manager</th><th>Access Roles</th><th>Status</th></tr></thead>
+              <thead><tr><th>Name</th><th>Role Title / Type</th><th>Department / Team</th><th>Manager</th><th>Access Roles</th><th>Status</th><th></th></tr></thead>
               <tbody>
                 {peopleList.map((p: any) => (
                   <tr key={p.id} className="clickrow" onClick={() => openPerson(p.id)}>
@@ -455,6 +486,7 @@ export default function PeopleOrgView({ me }: Props) {
                     <td>{p.manager_name || '—'}</td>
                     <td>{(p.roles || []).map((r: any) => r.name).join(', ') || <span className="pill warn">None</span>}</td>
                     <td><span className={`pill ${p.status === 'active' ? '' : p.status === 'invited' ? 'info' : 'bad'}`}>{statusLabel(p.status)}</span></td>
+                    <td><button type="button" className="secondary smallbtn" onClick={(e) => { e.stopPropagation(); setMailTo({ name: p.name, email: p.email }); }}>Inform via Mail</button></td>
                   </tr>
                 ))}
               </tbody>
@@ -673,6 +705,7 @@ export default function PeopleOrgView({ me }: Props) {
                 {selectedPerson.person.status === 'deactivated' && (
                   <button className="danger smallbtn" disabled={busy} onClick={() => changePersonStatus('archive')}>Archive</button>
                 )}
+                <button className="secondary smallbtn" onClick={() => setMailTo({ name: selectedPerson.person.name, email: selectedPerson.person.email })}>Inform via Mail</button>
                 <button className="secondary smallbtn" onClick={() => setSelectedPerson(null)}>Close</button>
               </div>
             </div>
@@ -770,8 +803,15 @@ export default function PeopleOrgView({ me }: Props) {
                 </div>
               </div>
             </div>
+            <Employee360 userId={selectedPerson.person.id} me={me} people={org?.people || []} />
           </section>
         </div>
+      )}
+
+      {mailTo && <InformMailModal name={mailTo.name} email={mailTo.email} onClose={() => setMailTo(null)} />}
+      {confirmAct && (
+        <ConfirmDialog title={confirmAct.title} message={confirmAct.message} confirmLabel={confirmAct.label} danger
+          onCancel={() => setConfirmAct(null)} onConfirm={async () => { const run = confirmAct.run; setConfirmAct(null); await run(); }} />
       )}
 
       {personModalOpen && (

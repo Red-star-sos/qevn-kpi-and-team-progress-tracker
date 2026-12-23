@@ -2,6 +2,7 @@
 import { useEffect, useState } from 'react';
 import { apiFetch, fmtDateTime, hasPerm, statusLabel } from '../lib/api';
 import type { MeResponse } from '../lib/types';
+import ConfirmDialog from './ConfirmDialog';
 
 type Props = {
   taskId: string;
@@ -12,6 +13,7 @@ type Props = {
 };
 
 export default function TaskDetailModal({ taskId, me, people, onClose, onUpdated }: Props) {
+  const [ask, setAsk] = useState<null | { title: string; message?: string; confirmLabel?: string; danger?: boolean; reasonLabel?: string; reasonRequired?: boolean; run: (reason: string) => void | Promise<void> }>(null);
   const [detail, setDetail] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -319,8 +321,13 @@ export default function TaskDetailModal({ taskId, me, people, onClose, onUpdated
     }
   }
 
-  async function archiveTask() {
-    if (!task || !window.confirm('Archive this completed/cancelled task? It remains preserved in audit history.')) return;
+  function archiveTask() {
+    if (!task) return;
+    setAsk({ title: 'Archive this task?', message: 'It remains preserved in audit history.', confirmLabel: 'Archive', run: () => doArchiveTask() });
+  }
+
+  async function doArchiveTask() {
+    if (!task) return;
     setBusy(true);
     setErr('');
     try {
@@ -341,6 +348,7 @@ export default function TaskDetailModal({ taskId, me, people, onClose, onUpdated
 
   return (
     <div className="drawerback" onClick={onClose}>
+      {ask && <ConfirmDialog title={ask.title} message={ask.message} confirmLabel={ask.confirmLabel} danger={ask.danger} reasonLabel={ask.reasonLabel} reasonRequired={ask.reasonRequired} onCancel={() => setAsk(null)} onConfirm={async (r) => { const a = ask; setAsk(null); await a.run(r); }} />}
       <aside className="drawer" style={{ width: 'min(640px, 100vw)' }} role="dialog" aria-modal="true" aria-label="Task Details" onClick={(e) => e.stopPropagation()}>
         <div className="panelhead">
           <div>

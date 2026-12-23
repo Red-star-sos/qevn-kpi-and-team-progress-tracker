@@ -35,7 +35,7 @@ async def test_idempotent_replay_and_state_changes(env):
     async with mk() as s: a = await svc.perform(s, user_id=str(ids["emp"]), action="start", device_id="d1", idem_key="K1")
     async with mk() as s: b = await svc.perform(s, user_id=str(ids["emp"]), action="start", device_id="d1", idem_key="K1")
     assert a == b and a["state"] == "working"                                    # NFR-13: replay returns stored response
-    async with mk() as s: bs = await svc.perform(s, user_id=str(ids["emp"]), action="break_start", device_id="d1", idem_key=key(), break_type="meal")
+    async with mk() as s: bs = await svc.perform(s, user_id=str(ids["emp"]), action="break_start", device_id="d1", idem_key=key(), break_type="meal", break_reason="lunch")
     assert bs["state"] == "on_break"
     async with mk() as s: br = await svc.perform(s, user_id=str(ids["emp"]), action="break_end", device_id="d1", idem_key=key())
     assert br["state"] == "working"

@@ -2,6 +2,7 @@
 import { useEffect, useState } from 'react';
 import { apiFetch, fmtDateTime, hasPerm, statusLabel } from '../../lib/api';
 import type { MeResponse } from '../../lib/types';
+import ConfirmDialog from '../ConfirmDialog';
 import ForecastDrawer from '../ForecastDrawer';
 import StatusChip from '../StatusChip';
 
@@ -28,6 +29,7 @@ export default function GoalsView({ me }: Props) {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
+  const [decision, setDecision] = useState<{ id: string; approve: boolean } | null>(null);
   const [notice, setNotice] = useState('');
 
   const tz = me?.user?.timezone;
@@ -130,9 +132,7 @@ export default function GoalsView({ me }: Props) {
     }
   }
 
-  async function decideActual(actualId: string, approve: boolean) {
-    const comment = window.prompt(approve ? 'Optional approval note:' : 'Reason for rejecting actual:');
-    if (!approve && (!comment || !comment.trim())) return;
+  async function decideActual(actualId: string, approve: boolean, comment: string) {
     setBusy(true);
     try {
       await apiFetch(`/cycles/actuals/${actualId}/decision`, {
@@ -270,7 +270,7 @@ export default function GoalsView({ me }: Props) {
                               </button>
                             )}
                             {a.pending_actual && canApproveGoals && a.pending_actual.entered_by !== me?.user?.user_id && (
-                              <button type="button" className="secondary smallbtn" disabled={busy} onClick={() => decideActual(a.pending_actual.id, true)}>
+                              <button type="button" className="secondary smallbtn" disabled={busy} onClick={() => setDecision({ id: a.pending_actual.id, approve: true })}>
                                 Approve ({a.pending_actual.value})
                               </button>
                             )}
@@ -376,8 +376,8 @@ export default function GoalsView({ me }: Props) {
                               <span className="pill info">Pending: {a.pending_actual.value}</span>
                               {canApproveGoals && a.pending_actual.entered_by !== me?.user?.user_id && (
                                 <div className="btn-row" style={{ marginTop: 4 }}>
-                                  <button className="primary smallbtn" disabled={busy} onClick={() => decideActual(a.pending_actual.id, true)}>Approve</button>
-                                  <button className="secondary smallbtn" disabled={busy} onClick={() => decideActual(a.pending_actual.id, false)}>Reject</button>
+                                  <button className="primary smallbtn" disabled={busy} onClick={() => setDecision({ id: a.pending_actual.id, approve: true })}>Approve</button>
+                                  <button className="secondary smallbtn" disabled={busy} onClick={() => setDecision({ id: a.pending_actual.id, approve: false })}>Reject</button>
                                 </div>
                               )}
                             </div>
@@ -520,6 +520,12 @@ export default function GoalsView({ me }: Props) {
           assignmentId={forecastAssId}
           onClose={() => setForecastAssId(null)}
         />
+      )}
+      {decision && (
+        <ConfirmDialog title={decision.approve ? 'Approve KPI actual' : 'Reject KPI actual'} confirmLabel={decision.approve ? 'Approve' : 'Reject'} danger={!decision.approve}
+          reasonLabel={decision.approve ? 'Approval note (optional)' : 'Rejection reason'} reasonRequired={!decision.approve}
+          onCancel={() => setDecision(null)}
+          onConfirm={async (reason) => { const d = decision; setDecision(null); await decideActual(d.id, d.approve, reason); }} />
       )}
     </>
   );

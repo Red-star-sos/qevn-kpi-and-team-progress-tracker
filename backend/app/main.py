@@ -11,7 +11,7 @@ from app.middleware import ObservabilityMiddleware, RateLimitMiddleware, Securit
 from app.migrate import ensure_migrated_once
 from app.services import metrics as metrics_svc
 from app.services.jwks import published_jwks
-from app.api import assistant, attendance, auth, billing, collab, daily, files, forecasts, github, goals, organization, reports, tasks, workspace
+from app.api import assistant, attendance, auth, billing, collab, daily, files, forecasts, github, goals, organization, report_uploads, reports, tasks, workspace
 from app.realtime import router as realtime_router
 from app.api.deps import engine
 from app.api.files import ensure_bucket_cors, s3_internal_client
@@ -96,6 +96,7 @@ app.include_router(goals.router)
 app.include_router(tasks.router)
 app.include_router(daily.router)
 app.include_router(reports.router)
+app.include_router(report_uploads.router)
 app.include_router(forecasts.router)
 app.include_router(files.router)
 app.include_router(collab.router)

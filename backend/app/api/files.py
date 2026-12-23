@@ -6,6 +6,7 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import text
+from app.services.audit import audit
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import get_principal, get_session
 from app.api.tasks import _userctx
@@ -149,6 +150,7 @@ async def evidence_link(evidence_id: str, p=Depends(get_principal), s: AsyncSess
         allowed = allows(p, "tasks", "view", ownerctx, assignees=ids) if ownerctx else (p.user.user_id in ids or team_ok or "org_wide" in p.grants.get(("tasks", "view"), frozenset()))
         if not allowed:
             raise HTTPException(404)
+        await audit(s, p.user.org_id, p.user.user_id, "evidence.download_link_issued", "task_evidence", evidence_id, {"task_id": str(r["task_id"])})
     if not r["storage_key"]:
         raise HTTPException(404, "evidence is not a stored file")
     try:

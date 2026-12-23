@@ -89,7 +89,8 @@ async def enforce_repos(s: AsyncSession, org_id: str, adding: int = 1) -> None:
 async def storage_used_bytes(s: AsyncSession, org_id: str) -> int:
     files = (await s.execute(text("SELECT coalesce(sum(size_bytes),0) FROM collab_files WHERE org_id=:o"), {"o": org_id})).scalar_one()
     ev = (await s.execute(text("SELECT coalesce(sum(quantity),0) FROM usage_events WHERE org_id=:o AND kind='evidence_upload_bytes'"), {"o": org_id})).scalar_one()
-    return int(files) + int(ev)
+    ru = (await s.execute(text("SELECT coalesce(sum(size_bytes),0) FROM report_uploads WHERE org_id=:o"), {"o": org_id})).scalar_one()
+    return int(files) + int(ev) + int(ru)
 
 
 async def enforce_storage(s: AsyncSession, org_id: str, adding_bytes: int) -> None:

@@ -2,15 +2,17 @@
 from __future__ import annotations
 
 import json
+import re
 import os
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
+from app.services.audit import audit
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_principal, get_session
@@ -18,6 +20,7 @@ from app.api.files import BLOCKED_EXTENSIONS, MAX_UPLOAD_BYTES, s3_internal_clie
 from app.domain.rbac import Principal
 from app.realtime import publish_org_event
 from app.services import billing as bl
+from app.storage import get_bytes, put_bytes
 from app.services.projects import seed_project_starter
 from app.services.github_sync import parse_github_repo as _parse_github_repo, sync_project_github as _sync_project_github
 
@@ -184,6 +187,42 @@ async def _seed_default_project_if_empty(s: AsyncSession, p: Principal) -> None:
     )
 
 
+_MESSAGE_SELECT = """
+    SELECT cm.*, u.name AS author_name, u.email AS author_email,
+           u.employment_type AS author_employment_type, u.role_title AS author_role_title,
+           u.avatar_url AS author_avatar_url,
+           EXISTS (
+             SELECT 1 FROM user_roles ur JOIN roles r ON r.id = ur.role_id
+             WHERE ur.user_id = u.id AND ur.revoked_at IS NULL AND r.status = 'active' AND r.is_super_admin = true
+           ) AS author_is_admin,
+           left(rp.body, 160) AS reply_body, rpu.name AS reply_author_name
+    FROM collab_messages cm
+    JOIN users u ON u.id = cm.author_id
+    LEFT JOIN collab_messages rp ON rp.id = cm.reply_to_id
+    LEFT JOIN users rpu ON rpu.id = rp.author_id
+"""
+
+_MENTION_RE = re.compile(r"@\[[^\]]{0,120}\]\(([0-9a-fA-F-]{36})\)")
+_TASK_RE = re.compile(r"#\[[^\]]{0,200}\]\(([0-9a-fA-F-]{36})\)")
+_INLINE_SIGS = {
+    "image/png": lambda d: d[:8] == b"\x89PNG\r\n\x1a\n",
+    "image/jpeg": lambda d: d[:3] == b"\xff\xd8\xff",
+    "image/gif": lambda d: d[:4] == b"GIF8",
+    "image/webp": lambda d: d[:4] == b"RIFF" and d[8:12] == b"WEBP",
+    "application/pdf": lambda d: d.lstrip()[:5] == b"%PDF-",
+}
+
+
+def _inline_ok(ctype: str, data: bytes) -> bool:
+    """Inline only allow-listed types whose bytes really match the declared type (the declared type is client-supplied)."""
+    check = _INLINE_SIGS.get((ctype or "").split(";")[0].strip().lower())
+    return bool(check and check(data))
+
+
+def _parse_mentions(body: str) -> tuple[set[str], set[str]]:
+    return {m.lower() for m in _MENTION_RE.findall(body)}, {m.lower() for m in _TASK_RE.findall(body)}
+
+
 @router.get("/projects")
 async def list_projects(p: Principal = Depends(get_principal), s: AsyncSession = Depends(get_session)):
     async with s.begin():
@@ -251,7 +290,7 @@ async def create_project(b: ProjectCreateBody, p: Principal = Depends(get_princi
         await seed_project_starter(s, p.user.org_id, str(row["id"]), p.user.user_id)
         if gh_owner and gh_repo:
             await bl.enforce_repos(s, p.user.org_id, 1)
-            sync_out = await _sync_project_github(s, p.user.org_id, str(row["id"]), gh_owner, gh_repo)
+            sync_out = await _sync_project_github(s, p.user.org_id, str(row["id"]), gh_owner, gh_repo, user_id=p.user.user_id)
             row = (await s.execute(text("SELECT * FROM collab_projects WHERE id=:id"), {"id": row["id"]})).mappings().one()
     await publish_org_event(p.user.org_id, "collab.project", {"project_id": str(row["id"]), "name": row["name"]})
     return {**dict(row), "sync": sync_out}
@@ -298,7 +337,7 @@ async def update_project(project_id: str, b: ProjectPatchBody, p: Principal = De
             )
         ).mappings().one()
         if gh_owner and gh_repo:
-            sync_out = await _sync_project_github(s, p.user.org_id, project_id, gh_owner, gh_repo)
+            sync_out = await _sync_project_github(s, p.user.org_id, project_id, gh_owner, gh_repo, user_id=p.user.user_id)
             row = (await s.execute(text("SELECT * FROM collab_projects WHERE id=:id"), {"id": project_id})).mappings().one()
     await publish_org_event(p.user.org_id, "collab.project", {"project_id": project_id, "process_status": row["process_status"]})
     return {**dict(row), "sync": sync_out}
@@ -310,7 +349,7 @@ async def sync_project_github_endpoint(project_id: str, p: Principal = Depends(g
         proj = await _ensure_project(s, p.user.org_id, project_id)
         if not proj.get("github_owner") or not proj.get("github_repo"):
             raise HTTPException(422, "Attach a public GitHub repository URL to this project first.")
-        out = await _sync_project_github(s, p.user.org_id, project_id, proj["github_owner"], proj["github_repo"])
+        out = await _sync_project_github(s, p.user.org_id, project_id, proj["github_owner"], proj["github_repo"], user_id=p.user.user_id)
     await publish_org_event(p.user.org_id, "collab.git", {"project_id": project_id, "synced": out.get("synced", 0)})
     return out
 
@@ -388,7 +427,7 @@ async def project_workspace(project_id: str, p: Principal = Depends(get_principa
                       AND ur.effective_from <= now() AND (ur.effective_to IS NULL OR ur.effective_to > now())
                     LEFT JOIN roles r ON r.id = ur.role_id AND r.status = 'active'
                     LEFT JOIN attendance_segments osg ON osg.user_id = u.id AND osg.ended_at IS NULL
-                    LEFT JOIN attendance_days ad ON ad.user_id = u.id AND ad.workday = current_date
+                    LEFT JOIN attendance_days ad ON ad.user_id = u.id AND ad.workday = (now() AT TIME ZONE COALESCE((SELECT ap_.timezone FROM attendance_policies ap_ WHERE ap_.org_id = u.org_id AND ap_.group_key = 'default'), u.timezone, 'UTC'))::date
                     WHERE u.org_id = :o AND u.status = 'active'
                     GROUP BY u.id, osg.kind, osg.break_type, osg.start_reason, ad.status, ad.net_seconds
                     ORDER BY is_admin DESC, u.name ASC
@@ -397,25 +436,8 @@ async def project_workspace(project_id: str, p: Principal = Depends(get_principa
             )
         ).mappings().all()
 
-        messages = (
-            await s.execute(
-                text("""
-                    SELECT cm.*, u.name AS author_name, u.email AS author_email,
-                           u.employment_type AS author_employment_type, u.role_title AS author_role_title,
-                           u.avatar_url AS author_avatar_url,
-                           EXISTS (
-                             SELECT 1 FROM user_roles ur JOIN roles r ON r.id = ur.role_id
-                             WHERE ur.user_id = u.id AND ur.revoked_at IS NULL AND r.status = 'active' AND r.is_super_admin = true
-                           ) AS author_is_admin
-                    FROM collab_messages cm
-                    JOIN users u ON u.id = cm.author_id
-                    WHERE cm.project_id = :p AND cm.org_id = :o
-                    ORDER BY cm.created_at ASC
-                    LIMIT 250
-                """),
-                {"p": project_id, "o": p.user.org_id},
-            )
-        ).mappings().all()
+        messages = list(reversed((await s.execute(text(_MESSAGE_SELECT + " WHERE cm.project_id = :p AND cm.org_id = :o ORDER BY cm.created_at DESC LIMIT 250"),
+                                  {"p": project_id, "o": p.user.org_id})).mappings().all()))
 
         milestones = (
             await s.execute(
@@ -576,6 +598,29 @@ async def project_workspace(project_id: str, p: Principal = Depends(get_principa
     }
 
 
+@router.get("/projects/{project_id}/messages")
+async def list_messages(project_id: str, channel: str | None = Query(None, pattern="^(general|planning|decisions|files)$"), q: str | None = Query(None, max_length=200),
+                        before: datetime | None = None, after: datetime | None = None, limit: int = Query(50, ge=1, le=200),
+                        p: Principal = Depends(get_principal), s: AsyncSession = Depends(get_session)):
+    """Search / load-older / poll-newer. Returns chronological (oldest→newest) rows plus `has_more` for older pages."""
+    like = f"%{q.strip().replace(chr(92), chr(92) * 2).replace('%', chr(92) + '%').replace('_', chr(92) + '_')}%" if q and q.strip() else None
+    async with s.begin():
+        await _ensure_project(s, p.user.org_id, project_id)
+        rows = (await s.execute(text(_MESSAGE_SELECT + """
+            WHERE cm.project_id = :p AND cm.org_id = :o
+              AND (CAST(:ch AS text) IS NULL OR cm.channel = CAST(:ch AS text))
+              AND (CAST(:q AS text) IS NULL OR cm.body ILIKE CAST(:q AS text) OR u.name ILIKE CAST(:q AS text))
+              AND (CAST(:bf AS timestamptz) IS NULL OR cm.created_at < CAST(:bf AS timestamptz))
+              AND (CAST(:af AS timestamptz) IS NULL OR cm.created_at > CAST(:af AS timestamptz))
+            ORDER BY cm.created_at """ + ("ASC" if after else "DESC") + " LIMIT :lim"),
+            {"p": project_id, "o": p.user.org_id, "ch": channel, "q": like, "bf": before, "af": after, "lim": limit + 1})).mappings().all()
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    if not after:
+        rows = list(reversed(rows))
+    return {"items": [dict(r) for r in rows], "has_more": has_more and not after}
+
+
 @router.post("/projects/{project_id}/messages", status_code=201)
 async def send_message(project_id: str, b: MessageBody, p: Principal = Depends(get_principal), s: AsyncSession = Depends(get_session)):
     async with s.begin():
@@ -598,6 +643,7 @@ async def send_message(project_id: str, b: MessageBody, p: Principal = Depends(g
             )
         ).mappings().one()
         await s.execute(text("UPDATE collab_projects SET updated_at = clock_timestamp() WHERE id = :p"), {"p": project_id})
+        await audit(s, p.user.org_id, p.user.user_id, "collab.message_posted", "collab_message", row["id"], {"project_id": project_id, "channel": b.channel, "pinned": bool(b.is_pinned), "length": len(b.body)})
         author_name = (await s.execute(text("SELECT name FROM users WHERE id = :u"), {"u": p.user.user_id})).scalar() or "Teammate"
         if b.channel in ("decisions", "general") and ("@all" in b.body.lower() or b.is_pinned):
             teammates = (await s.execute(text("SELECT id FROM users WHERE org_id=:o AND status='active' AND id<>:u"), {"o": p.user.org_id, "u": p.user.user_id})).scalars().all()
@@ -612,12 +658,30 @@ async def send_message(project_id: str, b: MessageBody, p: Principal = Depends(g
                     text("INSERT INTO notifications(recipient_id,event,dedupe_key,payload) VALUES (:r,'collab.announcement',:k,CAST(:p AS jsonb)) ON CONFLICT DO NOTHING"),
                     {"r": tid, "k": f"collab:msg:{row['id']}:{tid}", "p": payload},
                 )
+        mentioned_ids, task_ids = _parse_mentions(b.body)
+        mentioned: list[dict[str, Any]] = []
+        if mentioned_ids:
+            mentioned = [dict(x) for x in (await s.execute(text("SELECT id::text AS id, name FROM users WHERE org_id=:o AND status='active' AND id::text = ANY(CAST(:ids AS text[]))"),
+                                                           {"o": p.user.org_id, "ids": list(mentioned_ids)})).mappings().all()]
+            note = json.dumps({"project_id": project_id, "project_name": proj["name"], "channel": b.channel, "message_id": str(row["id"]),
+                               "title": f"{author_name} mentioned you in {proj['name']}", "message": b.body.strip()[:160]})
+            for m in mentioned:
+                if m["id"] == p.user.user_id:
+                    continue
+                await s.execute(text("INSERT INTO notifications(recipient_id,event,dedupe_key,payload) VALUES (:r,'collab.mention',:k,CAST(:p AS jsonb)) ON CONFLICT DO NOTHING"),
+                                {"r": m["id"], "k": f"collab:mention:{row['id']}:{m['id']}", "p": note})
+        tasks_ref = [dict(x) for x in (await s.execute(text("SELECT id::text AS id, title FROM tasks WHERE org_id=:o AND id::text = ANY(CAST(:ids AS text[]))"), {"o": p.user.org_id, "ids": list(task_ids)})).mappings().all()] if task_ids else []
+        projects_ref = [dict(x) for x in (await s.execute(text("SELECT id::text AS id, name FROM collab_projects WHERE org_id=:o AND id::text = ANY(CAST(:ids AS text[]))"), {"o": p.user.org_id, "ids": list(task_ids)})).mappings().all()] if task_ids else []
     await publish_org_event(
         p.user.org_id,
         "collab.message",
         {"project_id": project_id, "message_id": str(row["id"]), "channel": b.channel, "author_name": author_name},
     )
+    for m in mentioned:
+        if m["id"] != p.user.user_id:
+            await publish_org_event(p.user.org_id, "notification.created", {"event": "collab.mention", "user_id": m["id"], "project_id": project_id, "author_name": author_name})
     result = dict(row)
+    result["mentions"] = {"users": mentioned, "tasks": tasks_ref, "projects": projects_ref}
     if "@qevn" in b.body.lower():
         # The bot's answer is RBAC-scoped to the asker, so it is returned only to them (and saved to their private thread) —
         # never broadcast into the shared channel where other members could read data they are not entitled to.
@@ -637,6 +701,7 @@ async def toggle_pin_message(message_id: str, p: Principal = Depends(get_princip
         ).mappings().first()
         if not row:
             raise HTTPException(404, "Message not found.")
+        await audit(s, p.user.org_id, p.user.user_id, "collab.message_pin_toggled", "collab_message", message_id, {"pinned": row["is_pinned"]})
     await publish_org_event(p.user.org_id, "collab.message", {"project_id": str(row["project_id"]), "message_id": message_id})
     return dict(row)
 
@@ -695,7 +760,7 @@ async def update_milestone(milestone_id: str, b: MilestonePatchBody, p: Principa
                     "d": b.description.strip() if b.description is not None else None,
                     "ph": b.phase,
                     "st": b.status,
-                    "ow": b.owner_id,
+                    "ow": b.owner_id or None,
                     "dd": b.due_date,
                 },
             )
@@ -843,12 +908,7 @@ async def upload_project_file(
         await bl.enforce_storage(s, p.user.org_id, len(raw))
     storage_key = f"collab/{p.user.org_id}/{project_id}/{uuid.uuid4()}-{filename}"
     try:
-        s3_internal_client().put_object(
-            Bucket=os.getenv("S3_BUCKET", "qevn"),
-            Key=storage_key,
-            Body=raw,
-            ContentType=ctype,
-        )
+        put_bytes(storage_key, raw, ctype)
     except Exception as exc:
         raise HTTPException(503, "Object storage is temporarily unavailable.") from exc
 
@@ -879,6 +939,7 @@ async def upload_project_file(
                 {"p": project_id, "o": p.user.org_id, "u": p.user.user_id, "ch": safe_channel, "bd": msg_body, "att": json.dumps(att)},
             )
         await s.execute(text("UPDATE collab_projects SET updated_at = clock_timestamp() WHERE id = :p"), {"p": project_id})
+        await audit(s, p.user.org_id, p.user.user_id, "collab.file_uploaded", "collab_file", f_row["id"], {"project_id": project_id, "filename": filename, "size_bytes": len(raw), "content_type": ctype})
 
     await publish_org_event(p.user.org_id, "collab.file", {"project_id": project_id, "file_id": str(f_row["id"]), "filename": filename})
     if share_in_chat:
@@ -887,24 +948,24 @@ async def upload_project_file(
 
 
 @router.get("/files/{file_id}/download")
-async def download_project_file(file_id: str, p: Principal = Depends(get_principal), s: AsyncSession = Depends(get_session)):
+async def download_project_file(file_id: str, inline: int = Query(0, ge=0, le=1), p: Principal = Depends(get_principal), s: AsyncSession = Depends(get_session)):
+    """Org-scoped file stream (S3 or STORAGE_DIR). `?inline=1` renders allow-listed image/PDF types whose bytes match their declared type."""
     async with s.begin():
         f_row = (
             await s.execute(
-                text("SELECT * FROM collab_files WHERE id=:i AND org_id=:o"),
+                text("SELECT cf.*, cp.status AS project_status FROM collab_files cf JOIN collab_projects cp ON cp.id = cf.project_id AND cp.org_id = cf.org_id WHERE cf.id=:i AND cf.org_id=:o"),
                 {"i": file_id, "o": p.user.org_id},
             )
         ).mappings().first()
         if not f_row:
             raise HTTPException(404, "Shared file not found.")
+        await audit(s, p.user.org_id, p.user.user_id, "collab.file_downloaded", "collab_file", file_id, {"filename": f_row["filename"], "inline": bool(inline)})
     try:
-        obj = s3_internal_client().get_object(Bucket=os.getenv("S3_BUCKET", "qevn"), Key=f_row["storage_key"])
-        data = obj["Body"].read()
+        data = get_bytes(f_row["storage_key"])
     except Exception as exc:
         raise HTTPException(503, "Unable to retrieve file from storage.") from exc
-
-    return Response(
-        content=data,
-        media_type=f_row["content_type"] or "application/octet-stream",
-        headers={"Content-Disposition": f'attachment; filename="{f_row["filename"]}"'},
-    )
+    ctype = (f_row["content_type"] or "application/octet-stream").split(";")[0].strip().lower()
+    safe_name = str(f_row["filename"]).replace('"', "").replace("\r", "").replace("\n", "")
+    can_inline = bool(inline) and _inline_ok(ctype, data)
+    headers = {"Content-Disposition": f'{"inline" if can_inline else "attachment"}; filename="{safe_name}"', "X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=300"}
+    return Response(content=data, media_type=ctype if can_inline else "application/octet-stream" if ctype in ("text/html", "image/svg+xml") else (f_row["content_type"] or "application/octet-stream"), headers=headers)

@@ -18,7 +18,7 @@ export default function VerifyEmailPage() {
     })
       .then((r) => r.json())
       .then((j) => {
-        if (j.ok || j.email_verified_at) {
+        if (j.verified) {
           setStatus('ok');
           setMsg('Email verified! Redirecting…');
           setTimeout(() => router.replace('/my-dashboard'), 1800);

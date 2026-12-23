@@ -1,11 +1,15 @@
 'use client';
 import { useEffect, useState } from 'react';
 import { apiFetch, statusLabel } from '../../lib/api';
+import Skeleton from '../Skeleton';
 import type { MeResponse } from '../../lib/types';
+import ConfirmDialog from '../ConfirmDialog';
 
 type Props = { me: MeResponse | null };
 
 export default function RoleLibraryView({ me }: Props) {
+  const [firstLoad, setFirstLoad] = useState(true);
+  const [ask, setAsk] = useState<null | { title: string; message?: string; confirmLabel?: string; danger?: boolean; reasonLabel?: string; reasonRequired?: boolean; run: (reason: string) => void | Promise<void> }>(null);
   const [tab, setTab] = useState<'studio' | 'rbac' | 'assignments'>('studio');
   const [templates, setTemplates] = useState<any[]>([]);
   const [selectedVerId, setSelectedVerId] = useState('');
@@ -101,7 +105,8 @@ export default function RoleLibraryView({ me }: Props) {
   }
 
   useEffect(() => {
-    load();
+    if (!me) return;
+    Promise.resolve(load()).finally(() => setFirstLoad(false));
   }, [me?.user?.user_id]);
 
   useEffect(() => {
@@ -225,8 +230,13 @@ export default function RoleLibraryView({ me }: Props) {
     loadStudio(studio.template.version_id);
   }
 
-  async function publishVersion() {
-    if (!studio || !window.confirm('Publish this template version? Published versions become immutable.')) return;
+  function publishVersion() {
+    if (!studio) return;
+    setAsk({ title: 'Publish this template version?', message: 'Published versions become immutable.', confirmLabel: 'Publish', run: () => doPublishVersion() });
+  }
+
+  async function doPublishVersion() {
+    if (!studio) return;
     setBusy(true);
     setErr('');
     try {
@@ -359,9 +369,17 @@ export default function RoleLibraryView({ me }: Props) {
     }
   }
 
-  async function roleAction(act: 'duplicate' | 'versions' | 'deactivate') {
+  function roleAction(act: 'duplicate' | 'versions' | 'deactivate') {
     if (!activeRole) return;
-    if (act === 'deactivate' && !window.confirm(`Deactivate role "${activeRole.name}"?`)) return;
+    if (act === 'deactivate') {
+      setAsk({ title: `Deactivate role "${activeRole.name}"?`, confirmLabel: 'Deactivate', danger: true, run: () => doRoleAction(act) });
+      return;
+    }
+    void doRoleAction(act);
+  }
+
+  async function doRoleAction(act: 'duplicate' | 'versions' | 'deactivate') {
+    if (!activeRole) return;
     setBusy(true);
     setErr('');
     try {
@@ -378,8 +396,10 @@ export default function RoleLibraryView({ me }: Props) {
 
   const isDraft = studio?.template?.status === 'draft';
 
+  if (firstLoad) return <Skeleton rows={5} label="Loading" />;
   return (
     <>
+      {ask && <ConfirmDialog title={ask.title} message={ask.message} confirmLabel={ask.confirmLabel} danger={ask.danger} reasonLabel={ask.reasonLabel} reasonRequired={ask.reasonRequired} onCancel={() => setAsk(null)} onConfirm={async (r) => { const a = ask; setAsk(null); await a.run(r); }} />}
       <div className="tabs">
         <button className={`tab ${tab === 'studio' ? 'active' : ''}`} onClick={() => setTab('studio')}>Role Template Studio ({templates.length})</button>
         <button className={`tab ${tab === 'rbac' ? 'active' : ''}`} onClick={() => setTab('rbac')}>Custom RBAC Roles ({roles.length})</button>

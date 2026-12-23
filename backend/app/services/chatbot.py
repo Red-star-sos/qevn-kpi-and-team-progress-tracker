@@ -542,7 +542,7 @@ async def _h_eod(s: AsyncSession, p: Principal, arg: str | None) -> Reply:
                      suggestions=["What's my today's task?", "/reviews"])
     cards = []
     if rows:
-        eod_list = [{"title": f"{r['name']} — {r['workday']}", "subtitle": str((r["body"] or {}).get("done", []))[:100]} for r in rows[:8]]
+        eod_list = [{"title": f"{r['name']} — {r['workday']}", "subtitle": "; ".join((r["body"] or {}).get("accomplishments", []))[:100] or str((r["body"] or {}).get("summary") or "")[:100]} for r in rows[:8]]
         cards.append({"type": "list", "title": "Recent EOD Updates", "rows": eod_list})
     if esc:
         cards.append({"type": "list", "title": "Open Blockers", "rows": [{"title": r["raised_by"], "subtitle": f"{r['category']}: {r['description'][:90]}"} for r in esc]})

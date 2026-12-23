@@ -29,7 +29,7 @@ export default function ResetPasswordPage() {
       const res = await fetch('/api/backend/auth/reset-password', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token, new_password: password }),
+        body: JSON.stringify({ token, password }),
       });
       const j = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(j.detail || 'Could not reset password.');

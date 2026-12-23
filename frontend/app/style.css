@@ -2034,3 +2034,33 @@ html.dark .bot-bubble.user { background: var(--mid-green); }
   .live-pill { padding: 5px 9px; font-size: 11px; }
   .gh-hbar-row { grid-template-columns: 1fr; gap: 4px; }
 }
+
+/* ── Attendance calendar & admin roster (Phase 3) ── */
+.att-cal-summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:10px;margin:10px 0}
+.att-cal-summary>div{background:var(--card-bg);border:1px solid var(--line);border-radius:10px;padding:8px 10px;display:grid}
+.att-cal-summary b{font-size:18px;color:var(--ink)}.att-cal-summary small{color:var(--muted);font-size:11px}
+.att-cal-summary .pct b{color:var(--green)}
+.att-cal-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:6px}
+.att-cal-dow{font-size:11px;color:var(--muted);text-align:center;font-weight:600}
+.att-day{min-height:58px;border-radius:10px;border:1px solid var(--line);background:var(--card-bg);color:var(--ink);padding:5px;display:flex;flex-direction:column;align-items:flex-start;justify-content:space-between;cursor:pointer;text-align:left}
+.att-day .n{font-weight:700;font-size:13px}.att-day .b{font-size:10px;font-weight:600}
+.att-day.present{background:#e6f6ec;border-color:#34a56a;color:#14532d}
+.att-day.absent{background:#fdeaea;border-color:#d9534f;color:#7f1d1d}
+.att-day.leave{background:#fff4dc;border-color:#e0a526;color:#7a4e00}
+.att-day.off{background:#eef1f4;color:#5b6572}
+.att-day.upcoming{background:transparent;border-style:dashed;color:var(--muted)}
+.att-day.progress{background:#eaf2ff;border-color:#3b82f6;color:#1e3a8a}
+.att-day.today{outline:2px solid var(--green);animation:attPulse 1.8s ease-in-out infinite}
+.att-day.sel{box-shadow:0 0 0 2px var(--ink) inset}
+@keyframes attPulse{0%,100%{outline-offset:0}50%{outline-offset:2px}}
+@media (prefers-reduced-motion:reduce){.att-day.today{animation:none}}
+.att-cal-legend{display:flex;flex-wrap:wrap;gap:12px;font-size:11.5px;color:var(--muted);margin-top:10px}
+.att-cal-legend .dot{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:4px;vertical-align:-1px;border:1px solid var(--line)}
+.dot.present{background:#34a56a}.dot.absent{background:#d9534f}.dot.leave{background:#e0a526}.dot.off{background:#9aa5b1}.dot.upcoming{background:transparent;border-style:dashed}.dot.progress{background:#3b82f6}
+.att-day-detail{margin-top:12px;padding:12px;border:1px solid var(--line);border-radius:12px;background:var(--card-bg)}
+.live-dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px}
+.live-dot.on{background:#34a56a}.live-dot.off{background:#d9534f}
+.att-pct-bar{height:6px;border-radius:4px;background:var(--line);overflow:hidden;min-width:70px}.att-pct-bar>i{display:block;height:100%;background:var(--green)}
+.modal-backdrop{position:fixed;inset:0;background:rgba(15,23,42,.45);display:grid;place-items:center;z-index:80;padding:16px}
+.modal-card{background:var(--card-bg);border:1px solid var(--line);border-radius:14px;padding:18px;width:min(460px,100%);display:grid;gap:10px}
+.side-drawer{position:fixed;top:0;right:0;bottom:0;width:min(760px,100%);background:var(--bg);border-left:1px solid var(--line);z-index:70;overflow:auto;padding:18px;box-shadow:-8px 0 30px rgba(0,0,0,.18)}

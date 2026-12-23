@@ -92,3 +92,62 @@ async def dismiss_onboarding(p: Principal = Depends(require_admin), s: AsyncSess
     async with s.begin():
         await s.execute(text("UPDATE organizations SET onboarding_dismissed_at=now() WHERE id=:o"), {"o": p.user.org_id})
     return {"dismissed": True}
+
+
+# ---- registration passcodes (admin only; hashes / plaintext are never returned) ----
+from app.services import passcodes as _pc  # noqa: E402
+
+
+class PasscodePatch(BaseModel):
+    passcode: str | None = Field(None, min_length=3, max_length=64)
+    is_active: bool | None = None
+    single_use: bool | None = None
+
+
+@router.get("/passcodes")
+async def list_passcodes(p: Principal = Depends(require_admin), s: AsyncSession = Depends(get_session)):
+    async with s.begin():
+        await _pc.ensure_role_passcodes(s, p.user.org_id)
+        rows = (await s.execute(text("SELECT role_key,is_active,single_use,uses_count,last_used_at,rotated_at FROM role_passcodes WHERE org_id=:o"), {"o": p.user.org_id})).mappings().all()
+    order = {k: i for i, k in enumerate(_pc.ROLE_KEYS)}
+    return sorted((_pc.public_row(r) for r in rows), key=lambda r: order[r["role_key"]])
+
+
+@router.patch("/passcodes/{role_key}")
+async def patch_passcode(role_key: str, b: PasscodePatch, p: Principal = Depends(require_admin), s: AsyncSession = Depends(get_session)):
+    from app.api.auth import hash_password, verify_password
+
+    if role_key not in _pc.ROLE_KEYS:
+        raise HTTPException(404, "Unknown role.")
+    async with s.begin():
+        await _pc.ensure_role_passcodes(s, p.user.org_id)
+        rows = (await s.execute(text("SELECT * FROM role_passcodes WHERE org_id=:o FOR UPDATE"), {"o": p.user.org_id})).mappings().all()
+        cur = next(r for r in rows if r["role_key"] == role_key)
+        sets, params = [], {"i": cur["id"], "u": p.user.user_id}
+        rotated = False
+        if b.passcode is not None:
+            new = b.passcode.strip()
+            if len(new) < 3:
+                raise HTTPException(422, "Passcode must be at least 3 characters.")
+            for r in rows:
+                if r["role_key"] != role_key and verify_password(new, r["passcode_hash"]):
+                    raise HTTPException(422, "Passcode must be unique across Admin, Developer, and Intern roles.")
+            sets += ["passcode_hash=:h", "rotated_at=now()"]
+            params["h"] = hash_password(new)
+            rotated = True
+        if b.is_active is not None:
+            sets.append("is_active=:a")
+            params["a"] = b.is_active
+        if b.single_use is not None:
+            sets.append("single_use=:su")
+            params["su"] = b.single_use
+        if sets:
+            sets.append("updated_by=:u")
+            await s.execute(text(f"UPDATE role_passcodes SET {', '.join(sets)} WHERE id=:i"), params)
+        row = (await s.execute(text("SELECT role_key,is_active,single_use,uses_count,last_used_at,rotated_at FROM role_passcodes WHERE id=:i"), {"i": cur["id"]})).mappings().one()
+        await s.execute(
+            text("INSERT INTO audit_logs(org_id,actor_id,action,entity_type,entity_id,after) VALUES (:o,:u,'workspace.passcode_updated','role_passcode',:k,CAST(:a AS jsonb))"),
+            {"o": p.user.org_id, "u": p.user.user_id, "k": role_key,
+             "a": json.dumps({"role_key": role_key, "rotated": rotated, "is_active": bool(row["is_active"]), "single_use": bool(row["single_use"])})},
+        )
+    return _pc.public_row(row)

@@ -62,8 +62,12 @@ export default function OnboardingPage() {
         }
       })
       .catch((e: any) => {
+        if (e?.code === 'PASSCODE_REQUIRED') {
+          router.replace('/my-dashboard');
+          return;
+        }
         const msg = e?.message || '';
-        if (msg.toLowerCase().includes('authentication') || msg.toLowerCase().includes('401') || msg.toLowerCase().includes('session')) {
+        if (e?.status === 401 || msg.toLowerCase().includes('authentication') || msg.toLowerCase().includes('401') || msg.toLowerCase().includes('session')) {
           router.replace('/login?next=/onboarding');
         } else if (msg) {
           setError(msg);

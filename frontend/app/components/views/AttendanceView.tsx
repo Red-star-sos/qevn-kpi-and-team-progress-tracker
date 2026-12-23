@@ -1,13 +1,16 @@
 'use client';
+import AttendanceCalendar, { fmt12 } from '../AttendanceCalendar';
 import { useEffect, useState } from 'react';
 import { apiFetch, ApiError, fmtDateTime, fmtSeconds, fmtShortHours, getDeviceId, statusLabel } from '../../lib/api';
+import Skeleton from '../Skeleton';
 import type { AttendanceToday, DashboardSummary, MeResponse } from '../../lib/types';
 import BreakReasonModal from '../BreakReasonModal';
 
 type Props = { me: MeResponse | null };
 
 export default function AttendanceView({ me }: Props) {
-  const [tab, setTab] = useState<'timer' | 'ledger' | 'corrections' | 'leaves'>('timer');
+  const [firstLoad, setFirstLoad] = useState(true);
+  const [tab, setTab] = useState<'timer' | 'calendar' | 'ledger' | 'corrections' | 'leaves'>('timer');
   const [today, setToday] = useState<AttendanceToday | null>(null);
   const [ledger, setLedger] = useState<any>(null);
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
@@ -61,7 +64,8 @@ export default function AttendanceView({ me }: Props) {
   }
 
   useEffect(() => {
-    if (me) load();
+    if (!me) return;
+    Promise.resolve(load()).finally(() => setFirstLoad(false));
   }, [me?.user?.user_id]);
 
   useEffect(() => {
@@ -197,11 +201,13 @@ export default function AttendanceView({ me }: Props) {
   const weekly = summary?.weekly_attendance;
   const weeklyMaxSecs = weekly ? Math.max(weekly.daily_target_seconds * 1.25, ...weekly.days.map((d) => d.net_seconds), 3600) : 28800;
 
+  if (firstLoad) return <Skeleton rows={5} label="Loading" />;
   return (
     <>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 16 }}>
         <div className="tabs" style={{ marginBottom: 0, borderBottom: 0, paddingBottom: 0 }}>
           <button className={`tab ${tab === 'timer' ? 'active' : ''}`} onClick={() => setTab('timer')}>Timeline & Weekly Hours</button>
+          <button className={`tab ${tab === 'calendar' ? 'active' : ''}`} onClick={() => setTab('calendar')}>Monthly Calendar</button>
           <button className={`tab ${tab === 'ledger' ? 'active' : ''}`} onClick={() => setTab('ledger')}>Segments & Events Ledger</button>
           <button className={`tab ${tab === 'corrections' ? 'active' : ''}`} onClick={() => setTab('corrections')}>Corrections & Adjustments</button>
           <button className={`tab ${tab === 'leaves' ? 'active' : ''}`} onClick={() => setTab('leaves')}>Leave Requests</button>
@@ -229,7 +235,7 @@ export default function AttendanceView({ me }: Props) {
             <div className="panelhead">
               <div>
                 <h2>Workday {today?.workday || '—'} · Net Working Time</h2>
-                <p>Server-authoritative UTC tracking · Timezone: {tz || 'UTC'} · Day status: {statusLabel(today?.day_kind || 'scheduled')}</p>
+                <p>Server-authoritative UTC tracking · Timezone: {tz || 'UTC'} · Schedule {fmt12(today?.policy?.work_start_time || '10:00')} – {fmt12(today?.policy?.work_end_time || '18:00')} · Day status: {statusLabel(today?.day_kind || 'scheduled')}</p>
               </div>
               <div className="btn-row">
                 <span className={`pill ${today?.state === 'needs_review' ? 'bad' : today?.state === 'on_break' ? 'warn' : ''}`}>
@@ -422,6 +428,8 @@ export default function AttendanceView({ me }: Props) {
           </section>
         </>
       )}
+
+      {tab === 'calendar' && <AttendanceCalendar />}
 
       {tab === 'ledger' && (
         <div className="grid-2">

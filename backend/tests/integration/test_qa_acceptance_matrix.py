@@ -209,9 +209,9 @@ async def test_ac01_ac02_ac12_ac14_ac15_roles_cycles_and_snapshots(qa_env):
     assert c == 201
     c, cyc_pub = await _asgi(f"/cycles/{cid}/publish", "POST", {}, adm_h)
     assert c == 200 and cyc_pub["assignments"] == 15, cyc_pub
-    # Known defect DEF-008: POST /cycles/{cid}/activate raises TypeError (UUID not JSON serializable in goals.py:347 audit_logs)
-    with pytest.raises(TypeError, match="UUID is not JSON serializable"):
-        await _asgi(f"/cycles/{cid}/activate", "POST", {}, adm_h)
+    # DEF-008 fixed: activating a cycle used to raise TypeError (UUID not JSON serializable in the audit insert)
+    c_act, act = await _asgi(f"/cycles/{cid}/activate", "POST", {}, adm_h)
+    assert c_act == 200 and act["status"] == "active", act
     eng = create_async_engine(URL, poolclass=NullPool)
     async with eng.begin() as conn:
         await conn.execute(text("UPDATE goal_cycles SET status = 'active' WHERE id = :c"), {"c": cid})

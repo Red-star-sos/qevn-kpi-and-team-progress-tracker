@@ -129,6 +129,9 @@ async function exchangeAuthRoute(endpoint: string, payload: Record<string, any>)
     token: data?.token || '',
     maxAge: Number(data?.expires_in || 86400),
     user: data?.user || null,
+    signup: data?.detected_role
+      ? { detected_role: data.detected_role, detected_role_label: data.detected_role_label, dashboard_route: data.dashboard_route }
+      : null,
   };
 }
 
@@ -143,6 +146,7 @@ export async function POST(request: NextRequest) {
   let token = typeof body?.token === 'string' ? body.token.trim() : '';
   let maxAge = rememberMe ? 30 * 86400 : 86400;
   let userMeta: Record<string, any> | null = null;
+  let signupMeta: Record<string, any> | null = null;
 
   try {
     if (!token && body?.mode === 'signup') {
@@ -150,11 +154,10 @@ export async function POST(request: NextRequest) {
         name: body.name,
         email: body.email,
         password: body.password,
-        role_title: body.role_title || null,
+        confirm_password: body.confirm_password,
+        passcode: body.passcode,
         timezone: body.timezone || 'Asia/Kolkata',
-        workspace_mode: body.workspace_mode || 'join',
         org_id: body.org_id || null,
-        org_name: body.org_name || null,
         device_id: deviceId,
         remember_me: rememberMe,
       });
@@ -162,6 +165,7 @@ export async function POST(request: NextRequest) {
       token = out.token;
       maxAge = out.maxAge;
       userMeta = out.user;
+      signupMeta = out.signup;
     } else if (!token && body?.mode === 'login') {
       const out = await exchangeAuthRoute('/auth/login', {
         email: typeof body.email === 'string' && body.email.trim() ? body.email.trim() : null,
@@ -269,6 +273,8 @@ export async function POST(request: NextRequest) {
         auth_provider: userMeta.auth_provider || null,
         github_username: userMeta.github_username || null,
         last_route: userMeta.last_route || userMeta.preferences?.last_route || null,
+        primary_role: userMeta.primary_role || null,
+        dashboard_route: userMeta.dashboard_route || null,
         updated_at: new Date().toISOString(),
       }
     : null;
@@ -276,6 +282,7 @@ export async function POST(request: NextRequest) {
   const response = NextResponse.json({
     connected: true,
     user: userMeta,
+    ...(signupMeta ?? {}),
     last_session_hint: safeHint,
   });
   response.cookies.set(COOKIE_NAME, token, {

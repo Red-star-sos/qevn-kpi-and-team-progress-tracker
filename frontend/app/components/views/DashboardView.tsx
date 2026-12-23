@@ -9,11 +9,13 @@ import ForecastDrawer from '../ForecastDrawer';
 import StatusChip from '../StatusChip';
 import TaskCreateModal from '../TaskCreateModal';
 import TaskDetailModal from '../TaskDetailModal';
+import { AdminExtras, MemberExtras } from '../RoleDashboardExtras';
 
 type Props = {
   me: MeResponse | null;
   notifications: NotificationItem[];
   onRefreshShell: () => void;
+  variant?: 'admin' | 'developer' | 'intern';
 };
 
 function GitComboSvgChart({ series }: { series: GitDayPoint[] }) {
@@ -193,8 +195,9 @@ function DonutSplitChart({ commits, pushes, pulls }: { commits: number; pushes: 
   );
 }
 
-function Sparkline({ points, fallback = [40, 48, 52, 60, 66, 72] }: { points?: number[]; fallback?: number[] }) {
-  const arr = points && points.length >= 2 ? points : points?.length === 1 ? [points[0], points[0]] : fallback;
+function Sparkline({ points }: { points?: number[] }) {
+  if (!points || points.length === 0) return <span className="muted" style={{ fontSize: 11, flexShrink: 0 }}>No trend data yet</span>;
+  const arr = points.length >= 2 ? points : [points[0], points[0]];
   const min = Math.min(...arr);
   const max = Math.max(...arr);
   const span = max - min || 1;
@@ -212,8 +215,8 @@ function Sparkline({ points, fallback = [40, 48, 52, 60, 66, 72] }: { points?: n
   );
 }
 
-export default function DashboardView({ me, notifications, onRefreshShell }: Props) {
-  const [tab, setTab] = useState<'my' | 'org'>('my');
+export default function DashboardView({ me, notifications, onRefreshShell, variant }: Props) {
+  const [tab, setTab] = useState<'my' | 'org'>(variant === 'admin' ? 'org' : 'my');
   const [today, setToday] = useState<AttendanceToday | null>(null);
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [cycles, setCycles] = useState<any[]>([]);
@@ -243,7 +246,6 @@ export default function DashboardView({ me, notifications, onRefreshShell }: Pro
   const [projDesc, setProjDesc] = useState('');
   const [projProc, setProjProc] = useState<'working' | 'stopped'>('working');
   const [transferPrompt, setTransferPrompt] = useState(false);
-  const [previewSkel, setPreviewSkel] = useState(false);
   const [confettiSeed, setConfettiSeed] = useState(0);
   const [tickNow, setTickNow] = useState(Date.now());
   const [syncOffsetMs, setSyncOffsetMs] = useState(0);
@@ -518,20 +520,16 @@ export default function DashboardView({ me, notifications, onRefreshShell }: Pro
               {summary.cycle.name} · {summary.cycle.days_remaining} {summary.cycle.days_remaining === 1 ? 'day' : 'days'} left
             </span>
           )}
-          <button
-            type="button"
-            className="secondary smallbtn"
-            onClick={() => setPreviewSkel((v) => !v)}
-          >
-            {previewSkel ? 'Show live data' : 'Preview loading'}
-          </button>
         </div>
       </div>
 
       {err && <div className="errorbox" role="alert"><span>{err}</span><button onClick={() => setErr('')}>×</button></div>}
       {notice && <div className="hint"><span>{notice}</span><button className="secondary smallbtn" onClick={() => setNotice('')}>Dismiss</button></div>}
 
-      {previewSkel || loading ? (
+      {me && variant === 'admin' && <AdminExtras me={me} notifications={notifications} />}
+      {me && (variant === 'developer' || variant === 'intern') && <MemberExtras me={me} />}
+
+      {loading ? (
         <div style={{ display: 'grid', gap: 16 }} aria-busy="true" aria-label="Loading dashboard">
           <div className="stats">
             <div className="skel-card" style={{ height: 108 }} />

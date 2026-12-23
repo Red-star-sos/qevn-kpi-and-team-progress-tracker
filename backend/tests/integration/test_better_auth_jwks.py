@@ -111,6 +111,19 @@ async def ba_env(monkeypatch, tmp_path):
     monkeypatch.setenv("LOCAL_JWT_PRIVATE_KEY_PATH", str(key_file))
     monkeypatch.delenv("JWT_JWKS_URL", raising=False)
 
+    fails: dict[str, int] = {}
+
+    async def _count(keys):
+        return max([fails.get(k, 0) for k in keys] or [0])
+
+    async def _record(keys):
+        for k in keys:
+            fails[k] = fails.get(k, 0) + 1
+
+    from app.api import auth as auth_mod
+    monkeypatch.setattr(auth_mod, "_signup_failures", _count)
+    monkeypatch.setattr(auth_mod, "_signup_record_failure", _record)
+
     eng = create_async_engine(URL, poolclass=NullPool)
     mk = async_sessionmaker(eng, expire_on_commit=False, autobegin=False)
     monkeypatch.setattr(deps, "engine", eng)
@@ -145,9 +158,20 @@ async def test_better_auth_verified_provisioning_and_unverified_guard(ba_env):
         await c.execute(text('UPDATE "ba_user" SET "emailVerified" = true WHERE id = :id'), {"id": ba_id})
 
     verified_tok = _sign_ba_jwt(priv_pem, pub_pem, sub=ba_id, email=email, name="Better Auth User", email_verified=True)
+    # A verified but brand-new identity gets NO account until it presents a registration passcode
+    st_gate, gate = await _asgi_json("GET", "/me", token=verified_tok)
+    assert st_gate == 403 and gate["detail"]["code"] == "PASSCODE_REQUIRED"
+    st_bad, _ = await _asgi_json("POST", "/auth/complete-signup", token=verified_tok, body={"passcode": "wrong-code"})
+    assert st_bad == 403
+    async with eng.begin() as c:
+        assert (await c.execute(text("SELECT count(*) FROM users WHERE lower(email)=:e"), {"e": email})).scalar() == 0
+    st_done, done = await _asgi_json("POST", "/auth/complete-signup", token=verified_tok, body={"passcode": "002"})
+    assert st_done == 200
+    assert done["detected_role"] == "developer" and done["dashboard_route"] == "/developer-dashboard"
     st_me, me_body = await _asgi_json("GET", "/me", token=verified_tok)
     assert st_me == 200
     assert me_body["user"]["email"] == email
+    assert me_body["user"]["onboarding_completed"] is True
 
     st_sync, sync_body = await _asgi_json("POST", "/auth/sync-login", token=verified_tok)
     assert st_sync == 200

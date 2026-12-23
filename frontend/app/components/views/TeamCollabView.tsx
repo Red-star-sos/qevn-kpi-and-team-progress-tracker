@@ -1,10 +1,12 @@
 'use client';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { apiFetch, apiUpload, fmtDateTime, fmtShortHours, initials, statusLabel } from '../../lib/api';
+import { apiFetch, apiUpload, hasPerm, fmtDateTime, fmtShortHours, initials, statusLabel } from '../../lib/api';
 import type { AssistantCommand, AssistantMessage, CollabProject, GithubRepoPreviewResponse, MeResponse } from '../../lib/types';
 import GithubRepoPreviewCard from '../GithubRepoPreviewCard';
 import AssistantPanel, { AssistantCards } from '../AssistantPanel';
 import TaskDetailModal from '../TaskDetailModal';
+import TaskCreateModal from '../TaskCreateModal';
+import { AttachmentChip, fileUrl, IMAGE_TYPES, Lightbox, mentionSuggestions, PdfModal, RichBody } from '../CollabChatParts';
 
 type Props = {
   me: MeResponse | null;
@@ -71,9 +73,16 @@ export default function TeamCollabView({ me, onRefreshShell }: Props) {
   // Chat composer + Ask QEVN Bot & @mention / /slash helpers
   const [msgText, setMsgText] = useState('');
   const [replyTo, setReplyTo] = useState<any>(null);
+  const [olderMessages, setOlderMessages] = useState<any[]>([]);
+  const [hasMoreOlder, setHasMoreOlder] = useState(true);
+  const [searchQ, setSearchQ] = useState('');
+  const [searchRes, setSearchRes] = useState<any[] | null>(null);
+  const [lightbox, setLightbox] = useState<{ src: string; name: string } | null>(null);
+  const [pdfView, setPdfView] = useState<{ src: string; name: string } | null>(null);
+  const lastRealtime = useRef(Date.now());
   const [chatFile, setChatFile] = useState<File | null>(null);
   const [botPanelOpen, setBotPanelOpen] = useState(false);
-  const [localBotReplies, setLocalBotReplies] = useState<Array<{ id: string; prompt: string; reply: AssistantMessage }>>([]);
+  const [localBotReplies, setLocalBotReplies] = useState<Array<{ id: string; prompt: string; channel: string; reply: AssistantMessage }>>([]);
   const [slashCmds, setSlashCmds] = useState<AssistantCommand[]>([]);
   const [orgPeople, setOrgPeople] = useState<Array<{ name: string; role_title?: string | null; employment_type?: string }>>([]);
   const chatInputFileRef = useRef<HTMLInputElement | null>(null);
@@ -86,6 +95,7 @@ export default function TeamCollabView({ me, onRefreshShell }: Props) {
   const [msOwnerId, setMsOwnerId] = useState('');
   const [msDue, setMsDue] = useState('');
   const [linkTaskId, setLinkTaskId] = useState('');
+  const [createTaskOpen, setCreateTaskOpen] = useState(false);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
 
   // Files tab upload
@@ -110,7 +120,8 @@ export default function TeamCollabView({ me, onRefreshShell }: Props) {
       const list = await apiFetch<CollabProject[]>('/collab/projects');
       const arr = Array.isArray(list) ? list : [];
       setProjects(arr);
-      const target = preferredId && arr.some((p) => p.id === preferredId) ? preferredId : (activeId && arr.some((p) => p.id === activeId) ? activeId : arr[0]?.id || '');
+      const linked = typeof window !== 'undefined' && !activeId ? new URLSearchParams(window.location.search).get('project') : null;
+      const target = preferredId && arr.some((p) => p.id === preferredId) ? preferredId : linked && arr.some((p) => p.id === linked) ? linked : (activeId && arr.some((p) => p.id === activeId) ? activeId : arr[0]?.id || '');
       if (target) setActiveId(target);
       return target;
     } catch (e: any) {
@@ -143,6 +154,10 @@ export default function TeamCollabView({ me, onRefreshShell }: Props) {
   }, [me?.user?.user_id]);
 
   useEffect(() => {
+    setOlderMessages([]);
+    setHasMoreOlder(true);
+    setSearchRes(null);
+    setSearchQ('');
     if (activeId) loadWorkspace(activeId);
   }, [activeId]);
 
@@ -151,13 +166,18 @@ export default function TeamCollabView({ me, onRefreshShell }: Props) {
     function onRealtime(ev: Event) {
       const detail = (ev as CustomEvent).detail || {};
       const type = String(detail.type || '');
+      lastRealtime.current = Date.now();
       if (type.startsWith('collab.') || type === 'attendance.changed' || type === 'attendance.break_started' || type === 'task.updated' || type === 'task.assigned') {
         loadProjects(activeId).catch(() => {});
         if (activeId) loadWorkspace(activeId, true).catch(() => {});
       }
     }
     window.addEventListener('qevn:realtime', onRealtime);
-    return () => window.removeEventListener('qevn:realtime', onRealtime);
+    // Polling fallback: if no realtime event has arrived for 30s (SSE down), refresh quietly every 12s while the tab is visible.
+    const poll = setInterval(() => {
+      if (activeId && document.visibilityState === 'visible' && Date.now() - lastRealtime.current > 30000) loadWorkspace(activeId, true).catch(() => {});
+    }, 12000);
+    return () => { window.removeEventListener('qevn:realtime', onRealtime); clearInterval(poll); };
   }, [activeId]);
 
   useEffect(() => {
@@ -180,7 +200,11 @@ export default function TeamCollabView({ me, onRefreshShell }: Props) {
 
   const project = workspace?.project;
   const members: any[] = workspace?.members || [];
-  const allMessages: any[] = workspace?.messages || [];
+  const allMessages: any[] = useMemo(() => {
+    const cur: any[] = workspace?.messages || [];
+    const seen = new Set(cur.map((m: any) => m.id));
+    return [...olderMessages.filter((m) => !seen.has(m.id)), ...cur];
+  }, [workspace?.messages, olderMessages]);
   const milestones: any[] = workspace?.milestones || [];
   const linkedTasks: any[] = workspace?.linked_tasks || [];
   const availableTasks: any[] = workspace?.available_tasks || [];
@@ -189,11 +213,31 @@ export default function TeamCollabView({ me, onRefreshShell }: Props) {
   const gitActivities: any[] = workspace?.git_activities || [];
   const gitAnalytics = workspace?.git_analytics || { counts: { commits: 0, pushes: 0, pulls: 0, total: 0 }, series: [], contributors: [] };
 
+  const projectIdSet = useMemo(() => new Set(projects.map((p) => p.id)), [projects]);
   const channelMessages = useMemo(
-    () => allMessages.filter((m) => (channel === 'general' ? m.channel === 'general' || m.channel === 'files' : m.channel === channel)),
-    [allMessages, channel],
+    () => (searchRes ?? allMessages).filter((m) => (channel === 'general' ? m.channel === 'general' || m.channel === 'files' : m.channel === channel)),
+    [allMessages, searchRes, channel],
   );
   const pinnedMessages = useMemo(() => allMessages.filter((m) => m.is_pinned), [allMessages]);
+
+  async function loadOlder() {
+    if (!project || allMessages.length === 0) return;
+    try {
+      const r = await apiFetch<{ items: any[]; has_more: boolean }>(`/collab/projects/${project.id}/messages?before=${encodeURIComponent(allMessages[0].created_at)}&limit=50`);
+      setOlderMessages((prev) => [...r.items, ...prev]);
+      setHasMoreOlder(r.has_more);
+    } catch (e: any) { setErr(e.message || 'Could not load older messages'); }
+  }
+
+  async function runSearch(e: React.FormEvent) {
+    e.preventDefault();
+    if (!project) return;
+    if (!searchQ.trim()) { setSearchRes(null); return; }
+    try {
+      const r = await apiFetch<{ items: any[] }>(`/collab/projects/${project.id}/messages?q=${encodeURIComponent(searchQ.trim())}&limit=100`);
+      setSearchRes(r.items);
+    } catch (e2: any) { setErr(e2.message || 'Search failed'); }
+  }
 
   async function createProject(e: React.FormEvent) {
     e.preventDefault();
@@ -338,7 +382,7 @@ export default function TeamCollabView({ me, onRefreshShell }: Props) {
         method: 'POST',
         body: { message: promptText.trim(), project_id: project.id },
       });
-      setLocalBotReplies((prev) => [...prev, { id: `${Date.now()}`, prompt: promptText.trim(), reply }]);
+      setLocalBotReplies((prev) => [...prev, { id: `${Date.now()}`, prompt: promptText.trim(), channel, reply }]);
       setMsgText('');
       setTimeout(() => chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }), 50);
     } catch (e: any) {
@@ -353,7 +397,7 @@ export default function TeamCollabView({ me, onRefreshShell }: Props) {
     if (!project) return;
     if (!msgText.trim() && !chatFile) return;
     const raw = msgText.trim();
-    if (channel === 'general' && !chatFile && /(^|\s)@qevn\b/i.test(raw)) {
+    if (!chatFile && /(^|\s)@qevn\b/i.test(raw)) {
       await askBotInline(raw);
       return;
     }
@@ -808,7 +852,15 @@ export default function TeamCollabView({ me, onRefreshShell }: Props) {
                     </div>
                   )}
 
+                  <form onSubmit={runSearch} className="connectrow" style={{ marginBottom: 8 }}>
+                    <input value={searchQ} onChange={(e) => { setSearchQ(e.target.value); if (!e.target.value) setSearchRes(null); }} placeholder="Search messages in this project…" aria-label="Search messages" />
+                    <button className="secondary smallbtn">Search</button>
+                    {searchRes && <button type="button" className="secondary smallbtn" onClick={() => { setSearchRes(null); setSearchQ(''); }}>Clear ({searchRes.length})</button>}
+                  </form>
                   <div className="chat-feed">
+                    {!searchRes && allMessages.length >= 250 && hasMoreOlder && (
+                      <div style={{ textAlign: 'center' }}><button type="button" className="secondary smallbtn" onClick={loadOlder}>Load older messages</button></div>
+                    )}
                     {channelMessages.length === 0 ? (
                       <div className="empty">
                         <b>No messages in #{channel} yet</b>
@@ -816,7 +868,7 @@ export default function TeamCollabView({ me, onRefreshShell }: Props) {
                       </div>
                     ) : (
                       channelMessages.map((m) => {
-                        const parent = m.reply_to_id ? allMessages.find((x) => x.id === m.reply_to_id) : null;
+                        const parent = m.reply_to_id ? (allMessages.find((x) => x.id === m.reply_to_id) || (m.reply_body ? { author_name: m.reply_author_name, body: m.reply_body } : null)) : null;
                         return (
                           <article key={m.id} className={`chat-bubble ${m.author_is_admin ? 'admin' : ''}`}>
                             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -844,21 +896,14 @@ export default function TeamCollabView({ me, onRefreshShell }: Props) {
                               </div>
                             )}
 
-                            <div style={{ fontSize: 13.5, lineHeight: 1.5, whiteSpace: 'pre-wrap' }}>{m.body}</div>
+                            <div style={{ fontSize: 13.5, lineHeight: 1.5, whiteSpace: 'pre-wrap' }}><RichBody body={m.body} projectIds={projectIdSet} onOpenTask={setSelectedTaskId} /></div>
 
                             {Array.isArray(m.attachments) && m.attachments.length > 0 && (
-                              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 4 }}>
+                              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, marginTop: 4 }}>
                                 {m.attachments.map((att: any, idx: number) => (
-                                  <a
-                                    key={att.file_id || idx}
-                                    href={`/api/backend/collab/files/${att.file_id}/download`}
-                                    target="_blank"
-                                    rel="noreferrer"
-                                    className="secondary smallbtn"
-                                  >
-                                    <span className="material-symbols-outlined" style={{ fontSize: 15 }} aria-hidden="true">attach_file</span>
-                                    <span>{att.filename} ({fmtBytes(att.size_bytes)})</span>
-                                  </a>
+                                  <AttachmentChip key={att.file_id || idx} att={att} fmtBytes={fmtBytes}
+                                    onImage={(x) => setLightbox({ src: fileUrl(x.file_id, true), name: x.filename })}
+                                    onPdf={(x) => setPdfView({ src: fileUrl(x.file_id, true), name: x.filename })} />
                                 ))}
                               </div>
                             )}
@@ -866,7 +911,7 @@ export default function TeamCollabView({ me, onRefreshShell }: Props) {
                         );
                       })
                     )}
-                    {channel === 'general' && localBotReplies.map((item) => (
+                    {localBotReplies.filter((item) => item.channel === channel).map((item) => (
                       <article key={item.id} className="bot-bubble assistant" style={{ borderColor: 'var(--mid-green)' }}>
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -921,28 +966,13 @@ export default function TeamCollabView({ me, onRefreshShell }: Props) {
                   )}
 
                   {(() => {
-                    const mMatch = msgText.match(/(?:^|\s)@([A-Za-z0-9_.-]*)$/);
-                    if (!mMatch) return null;
-                    const q = mMatch[1].toLowerCase();
-                    const pool = [
-                      { label: '@qevn', sub: 'Ask QEVN Progress Bot (private reply)', value: '@qevn ' },
-                      { label: '@all', sub: 'Notify entire workspace channel', value: '@all ' },
-                      ...(orgPeople.length ? orgPeople : members).map((p: any) => ({
-                        label: `@${p.name}`,
-                        sub: p.role_title || p.employment_type || 'Member',
-                        value: `@${p.name} `,
-                      })),
-                    ].filter((it) => it.label.toLowerCase().includes(q) || it.sub.toLowerCase().includes(q));
-                    if (pool.length === 0) return null;
+                    const sg = mentionSuggestions(msgText, members, [...linkedTasks, ...availableTasks], projects);
+                    if (!sg) return null;
                     return (
-                      <div className="mention-popover" role="listbox" aria-label="Mention suggestions" style={{ marginTop: 8 }}>
-                        {pool.slice(0, 7).map((it) => (
-                          <button
-                            key={it.label}
-                            type="button"
-                            className="mention-item"
-                            onClick={() => setMsgText((cur) => cur.replace(/(?:^|\s)@[A-Za-z0-9_.-]*$/, (full) => (full.startsWith(' ') ? ' ' : '') + it.value))}
-                          >
+                      <div className="mention-popover" role="listbox" aria-label={sg.kind === '@' ? 'Mention suggestions' : 'Task and project suggestions'} style={{ marginTop: 8 }}>
+                        {sg.items.map((it) => (
+                          <button key={it.label + it.sub} type="button" className="mention-item"
+                            onClick={() => setMsgText((cur) => cur.replace(sg.re, (full) => (full.startsWith(' ') ? ' ' : '') + it.value))}>
                             <strong>{it.label}</strong>
                             <small style={{ color: 'var(--muted)' }}>{it.sub}</small>
                           </button>
@@ -968,7 +998,7 @@ export default function TeamCollabView({ me, onRefreshShell }: Props) {
                       <input
                         value={msgText}
                         onChange={(e) => setMsgText(e.target.value)}
-                        placeholder={`Message #${channel} (type @qevn to query progress privately, @ to mention teammates, @all to notify)...`}
+                        placeholder={`Message #${channel} (@ mention a teammate, # link a task or project, @qevn to ask the bot privately)...`}
                         style={{
                           flex: 1,
                           minWidth: 200,
@@ -1281,6 +1311,7 @@ export default function TeamCollabView({ me, onRefreshShell }: Props) {
                           ))}
                         </select>
                         <button type="button" className="secondary smallbtn" disabled={!linkTaskId} onClick={attachTask}>Link Task</button>
+                        {hasPerm(me, 'tasks', 'create') && <button type="button" className="primary smallbtn" onClick={() => setCreateTaskOpen(true)}>+ Create Task</button>}
                       </div>
                     </div>
                     {linkedTasks.length === 0 ? (
@@ -1345,7 +1376,12 @@ export default function TeamCollabView({ me, onRefreshShell }: Props) {
                           {files.map((f) => (
                             <tr key={f.id}>
                               <td>
+                                {IMAGE_TYPES.includes(String(f.content_type || '').toLowerCase()) && (
+                                  <button type="button" onClick={() => setLightbox({ src: fileUrl(f.id, true), name: f.filename })} style={{ border: 0, padding: 0, background: 'none', cursor: 'zoom-in', float: 'left', marginRight: 8 }} aria-label={`Preview ${f.filename}`}>
+                                    <img src={fileUrl(f.id, true)} alt="" loading="lazy" style={{ width: 44, height: 44, objectFit: 'cover', borderRadius: 6 }} />
+                                  </button>)}
                                 <strong>{f.filename}</strong>
+                                {String(f.content_type || '').toLowerCase() === 'application/pdf' && <> <button type="button" className="pill" style={{ cursor: 'pointer', border: 0 }} onClick={() => setPdfView({ src: fileUrl(f.id, true), name: f.filename })}>PDF · Preview</button></>}
                                 {f.note && <div><small style={{ color: 'var(--muted)' }}>{f.note}</small></div>}
                               </td>
                               <td>{f.uploader_name} <span className="role-chip-sm">{f.uploader_employment_type}</span></td>
@@ -1541,6 +1577,25 @@ export default function TeamCollabView({ me, onRefreshShell }: Props) {
         </div>
       )}
 
+      {lightbox && <Lightbox src={lightbox.src} name={lightbox.name} onClose={() => setLightbox(null)} />}
+      {pdfView && <PdfModal src={pdfView.src} name={pdfView.name} onClose={() => setPdfView(null)} />}
+      {createTaskOpen && project && (
+        <TaskCreateModal
+          mode="single"
+          people={members.map((m: any) => ({ id: m.id, name: m.name, email: m.email, employment_type: m.employment_type, role_title: m.role_title }))}
+          onClose={() => setCreateTaskOpen(false)}
+          onCreated={async (res) => {
+            try {
+              if (res?.taskId) await apiFetch(`/collab/projects/${project.id}/tasks/${res.taskId}`, { method: 'POST' });
+              setNotice(res?.taskId ? `Task created and linked to ${project.name}.` : (res?.message || 'Task created.'));
+              await loadProjects(project.id);
+              await loadWorkspace(project.id, true);
+            } catch (e: any) {
+              setErr(`Task created but could not be linked: ${e.message}`);
+            }
+          }}
+        />
+      )}
       {selectedTaskId && (
         <TaskDetailModal
           taskId={selectedTaskId}

@@ -146,6 +146,9 @@ class ReviewerBody(BaseModel):
     kind: str
 
 
+import datetime as _dt
+
+
 class PolicyBody(BaseModel):
     group_key: str = "default"
     target_seconds: int = 21600
@@ -157,6 +160,9 @@ class PolicyBody(BaseModel):
     stale_after_seconds: int = 300
     long_break_seconds: int | None = None
     break_types: list[str] = ["meal", "personal", "short", "other"]
+    work_start_time: _dt.time = _dt.time(10, 0)
+    work_end_time: _dt.time = _dt.time(18, 0)
+    notify_admin_on_break: bool = True
 
 
 class CalendarDayBody(BaseModel):
@@ -249,6 +255,9 @@ async def permission_catalog(p=Depends(require_perm("roles", "view"))):
 
 @router.get("/organization")
 async def organization(p=Depends(require_perm("org", "view")), s: AsyncSession = Depends(get_session)):
+    scopes = p.grants.get(("org", "view"), frozenset())
+    if not scopes & {"org_wide", "department", "team"}:
+        raise HTTPException(403, "Organization directory requires org, department or team scope")
     async with s.begin():
         org = (await s.execute(text("SELECT id,name,timezone,status FROM organizations WHERE id=:o"), {"o": p.user.org_id})).mappings().first()
         depts = (
@@ -314,17 +323,20 @@ async def organization(p=Depends(require_perm("org", "view")), s: AsyncSession =
         )
         if allows(p, "org", "view", ctx):
             visible.append(dict(x))
-    scopes = p.grants.get(("org", "view"), frozenset())
+    org_wide = "org_wide" in scopes
     visible_depts = [
-        dict(x)
-        for x in depts
-        if "org_wide" in scopes or str(x["id"]) in p.managed_department_ids or str(x["id"]) == p.user.department_id
+        dict(x) for x in depts
+        if org_wide or str(x["id"]) in p.managed_department_ids
     ]
     visible_teams = [
-        dict(x)
-        for x in teams
-        if "org_wide" in scopes or str(x["id"]) in p.managed_team_ids or str(x["id"]) == p.user.team_id
+        dict(x) for x in teams
+        if org_wide or str(x["id"]) in p.managed_team_ids or str(x["department_id"]) in p.managed_department_ids
     ]
+    can_roles = allows(p, "roles", "view")
+    for v in visible:
+        if not can_roles:
+            v.pop("roles", None)
+            v.pop("auth_subject", None)
     return {
         "organization": dict(org) if org and "org_wide" in scopes else None,
         "departments": visible_depts,
@@ -723,6 +735,8 @@ async def remove_reviewer(user_id: str, reviewer_id: str, kind: str, p=Depends(r
 @router.post("/users/roles", status_code=201)
 async def assign_user_role(b: AssignRoleBody, p=Depends(require_perm("roles", "assign")), s: AsyncSession = Depends(get_session)):
     require_orgwide(p, "roles", "assign")
+    if b.user_id == p.user.user_id:
+        raise HTTPException(403, "You cannot change your own roles.")
     async with s.begin():
         target = (await s.execute(text("SELECT org_id FROM users WHERE id=:u"), {"u": b.user_id})).scalar()
         role = (await s.execute(text("SELECT org_id FROM roles WHERE id=:r AND status='active'"), {"r": b.role_id})).scalar()
@@ -740,6 +754,9 @@ async def assign_user_role(b: AssignRoleBody, p=Depends(require_perm("roles", "a
 async def revoke_user_role(assignment_id: str, p=Depends(require_perm("roles", "delete")), s: AsyncSession = Depends(get_session)):
     require_orgwide(p, "roles", "delete")
     async with s.begin():
+        own = (await s.execute(text("SELECT user_id FROM user_roles WHERE id=:id"), {"id": assignment_id})).scalar()
+        if own is not None and str(own) == p.user.user_id:
+            raise HTTPException(403, "You cannot change your own roles.")
         try:
             row = (
                 await s.execute(
@@ -824,7 +841,7 @@ async def preview_template_assignment(b: AssignTemplateBody, p=Depends(require_p
 async def list_attendance_policies(p=Depends(require_perm("attendance", "view")), s: AsyncSession = Depends(get_session)):
     require_orgwide(p, "attendance", "view")
     async with s.begin():
-        rows = (await s.execute(text("SELECT id,group_key,target_seconds,workdays,timezone,workday_cutoff,auto_start,overtime_enabled,overnight_enabled,stale_after_seconds,long_break_seconds,break_types FROM attendance_policies WHERE org_id=:o ORDER BY (group_key='default') DESC, group_key"), {"o": p.user.org_id})).mappings().all()
+        rows = (await s.execute(text("SELECT id,group_key,target_seconds,workdays,timezone,workday_cutoff,auto_start,overtime_enabled,overnight_enabled,stale_after_seconds,long_break_seconds,break_types,work_start_time,work_end_time,notify_admin_on_break FROM attendance_policies WHERE org_id=:o ORDER BY (group_key='default') DESC, group_key"), {"o": p.user.org_id})).mappings().all()
     return [dict(r) for r in rows]
 
 
@@ -832,8 +849,8 @@ async def list_attendance_policies(p=Depends(require_perm("attendance", "view"))
 async def attendance_policy(group_key: str = "default", p=Depends(require_perm("attendance", "view")), s: AsyncSession = Depends(get_session)):
     require_orgwide(p, "attendance", "view")
     async with s.begin():
-        r = (await s.execute(text("SELECT group_key,target_seconds,workdays,timezone,workday_cutoff,auto_start,overtime_enabled,overnight_enabled,stale_after_seconds,long_break_seconds,break_types FROM attendance_policies WHERE org_id=:o ORDER BY (group_key=:g) DESC, (group_key='default') DESC LIMIT 1"), {"o": p.user.org_id, "g": group_key})).mappings().first()
-    return dict(r) if r else {"group_key": "default", "target_seconds": 21600, "workdays": [1, 2, 3, 4, 5], "timezone": "UTC", "auto_start": True, "overtime_enabled": False, "overnight_enabled": False, "stale_after_seconds": 300, "long_break_seconds": None, "break_types": ["meal", "personal", "short", "other"]}
+        r = (await s.execute(text("SELECT group_key,target_seconds,workdays,timezone,workday_cutoff,auto_start,overtime_enabled,overnight_enabled,stale_after_seconds,long_break_seconds,break_types,work_start_time,work_end_time,notify_admin_on_break FROM attendance_policies WHERE org_id=:o ORDER BY (group_key=:g) DESC, (group_key='default') DESC LIMIT 1"), {"o": p.user.org_id, "g": group_key})).mappings().first()
+    return dict(r) if r else {"group_key": "default", "target_seconds": 21600, "workdays": [1, 2, 3, 4, 5], "timezone": "UTC", "auto_start": True, "overtime_enabled": False, "overnight_enabled": False, "stale_after_seconds": 300, "long_break_seconds": None, "break_types": ["meal", "personal", "short", "other"], "work_start_time": "10:00:00", "work_end_time": "18:00:00", "notify_admin_on_break": True}
 
 
 @router.put("/attendance-policy")
@@ -841,14 +858,16 @@ async def update_attendance_policy(b: PolicyBody, p=Depends(require_perm("attend
     require_orgwide(p, "attendance", "edit")
     if b.target_seconds < 1 or any(x not in range(1, 8) for x in b.workdays):
         raise HTTPException(422, "invalid target or ISO workday")
+    if b.work_end_time <= b.work_start_time:
+        raise HTTPException(422, "work_end_time must be after work_start_time")
     async with s.begin():
         r = (
             await s.execute(
                 text(
-                    "INSERT INTO attendance_policies(org_id,group_key,target_seconds,workdays,timezone,auto_start,overtime_enabled,overnight_enabled,stale_after_seconds,long_break_seconds,break_types) "
-                    "VALUES (:o,:g,:t,:w,:z,:a,:ot,:on,:st,:lb,:bt) "
-                    "ON CONFLICT(org_id,group_key) DO UPDATE SET target_seconds=:t,workdays=:w,timezone=:z,auto_start=:a,overtime_enabled=:ot,overnight_enabled=:on,stale_after_seconds=:st,long_break_seconds=:lb,break_types=:bt "
-                    "RETURNING group_key,target_seconds,workdays,timezone,auto_start,overtime_enabled,overnight_enabled,stale_after_seconds,long_break_seconds,break_types"
+                    "INSERT INTO attendance_policies(org_id,group_key,target_seconds,workdays,timezone,auto_start,overtime_enabled,overnight_enabled,stale_after_seconds,long_break_seconds,break_types,work_start_time,work_end_time,notify_admin_on_break) "
+                    "VALUES (:o,:g,:t,:w,:z,:a,:ot,:on,:st,:lb,:bt,:ws,:we,:nb) "
+                    "ON CONFLICT(org_id,group_key) DO UPDATE SET target_seconds=:t,workdays=:w,timezone=:z,auto_start=:a,overtime_enabled=:ot,overnight_enabled=:on,stale_after_seconds=:st,long_break_seconds=:lb,break_types=:bt,work_start_time=:ws,work_end_time=:we,notify_admin_on_break=:nb "
+                    "RETURNING group_key,target_seconds,workdays,timezone,auto_start,overtime_enabled,overnight_enabled,stale_after_seconds,long_break_seconds,break_types,work_start_time,work_end_time,notify_admin_on_break"
                 ),
                 {
                     "o": p.user.org_id,
@@ -862,10 +881,13 @@ async def update_attendance_policy(b: PolicyBody, p=Depends(require_perm("attend
                     "st": b.stale_after_seconds,
                     "lb": b.long_break_seconds,
                     "bt": b.break_types,
+                    "ws": b.work_start_time,
+                    "we": b.work_end_time,
+                    "nb": b.notify_admin_on_break,
                 },
             )
         ).mappings().one()
-        await _audit(s, p, "attendance.policy_changed", "attendance_policy", b.group_key, b.model_dump())
+        await _audit(s, p, "attendance.policy_changed", "attendance_policy", b.group_key, b.model_dump(mode="json"))
     return dict(r)
 
 

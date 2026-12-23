@@ -6,7 +6,7 @@ import Link from 'next/link';
 export default function AcceptInvitePage() {
   const router = useRouter();
   const [token, setToken] = useState('');
-  const [preview, setPreview] = useState<{ org_name: string; role: string; email: string } | null>(null);
+  const [preview, setPreview] = useState<{ org_name: string; role_name: string; email: string } | null>(null);
   const [name, setName] = useState('');
   const [password, setPassword] = useState('');
   const [showPw, setShowPw] = useState(false);
@@ -58,7 +58,7 @@ export default function AcceptInvitePage() {
             <h1 style={{ fontSize: 20 }}>Accept workspace invite</h1>
             {preview && (
               <p style={{ marginTop: 6 }}>
-                You've been invited to <strong>{preview.org_name}</strong> as <strong>{preview.role}</strong> ({preview.email}).
+                You've been invited to <strong>{preview.org_name}</strong> as <strong>{preview.role_name}</strong> ({preview.email}).
               </p>
             )}
           </div>

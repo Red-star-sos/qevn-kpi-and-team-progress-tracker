@@ -164,11 +164,13 @@ async def _index_eod_update(session: AsyncSession, org_id: str, eod_id: str) -> 
     if not row:
         return 0
     body = row["body"] or {}
-    done = "; ".join(body.get("done", []))
-    nxt = "; ".join(body.get("next", []))
+    done = "; ".join(body.get("accomplishments", []))
+    nxt = "; ".join(body.get("next_priorities", []))
     blockers = "; ".join(body.get("blockers", []))
+    extra = f" Working on: {body.get('currently_working_on')}." if body.get("currently_working_on") else ""
+    extra += f" Summary: {body.get('summary')}." if body.get("summary") else ""
     content = (f"Author: {row['user_name']}. Date: {row['workday']}. "
-               f"Done: {done}. Next: {nxt}. Blockers: {blockers}.")
+               f"Done: {done}. Next: {nxt}. Blockers: {blockers}.{extra}")
     title = f"EOD {row['workday']} — {row['user_name']}"
     await _upsert_chunk(session, org_id, "eod_update", eod_id, row["user_id"], None,
                         "manager", title, content,

@@ -1,6 +1,7 @@
 'use client';
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import { apiFetch, initials } from '../lib/api';
 import QevnBrand from '../components/QevnBrand';
 
@@ -11,6 +12,14 @@ const TIMEZONES = [
 ];
 
 export default function ProfilePage() {
+  const router = useRouter();
+  const [signingOut, setSigningOut] = useState(false);
+  async function signOut() {
+    setSigningOut(true);
+    await fetch('/api/auth/sign-out', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).catch(() => {});
+    await fetch('/api/session', { method: 'DELETE' }).catch(() => {});
+    router.replace('/login');
+  }
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
@@ -55,7 +64,18 @@ export default function ProfilePage() {
         setGhUser(u.github_username || '');
         setAvatarUrl(u.avatar_url || u.github_avatar_url || '');
       })
-      .catch((e: any) => setError(e?.message || 'Could not load profile.'))
+      .catch((e: any) => {
+        if (e?.code === 'PASSCODE_REQUIRED') {
+          router.replace('/my-dashboard');
+          return;
+        }
+        const msg = e?.message || '';
+        if (e?.status === 401 || msg.toLowerCase().includes('authentication')) {
+          router.replace('/login?next=/profile');
+          return;
+        }
+        setError(msg || 'Could not load profile.');
+      })
       .finally(() => setLoading(false));
   }, []);
 
@@ -175,9 +195,15 @@ export default function ProfilePage() {
                   </p>
                 </div>
               </div>
-              <button type="button" className="primary" onClick={save} disabled={saving}>
-                {saving ? 'Saving…' : 'Save Changes'}
-              </button>
+              <div className="btn-row">
+                <button type="button" className="primary" onClick={save} disabled={saving}>
+                  {saving ? 'Saving…' : 'Save Changes'}
+                </button>
+                <button type="button" className="secondary" onClick={signOut} disabled={signingOut}>
+                  <span className="material-symbols-outlined" style={{ fontSize: 17 }} aria-hidden="true">logout</span>
+                  <span>{signingOut ? 'Signing out…' : 'Sign out'}</span>
+                </button>
+              </div>
             </section>
 
             {error && (

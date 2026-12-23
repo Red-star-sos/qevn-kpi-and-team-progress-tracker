@@ -344,13 +344,13 @@ async def activate_cycle(cycle_id: str, p=Depends(require_perm("cycles", "edit")
     async with s.begin():
         r = (await s.execute(text("UPDATE goal_cycles SET status='active' WHERE id=:c AND org_id=:o AND status='published' RETURNING id,status"), {"c": cycle_id, "o": p.user.org_id})).mappings().first()
         if r:
-            await s.execute(text("INSERT INTO audit_logs(org_id,actor_id,action,entity_type,entity_id,after) VALUES (:o,:u,'cycle.activated','goal_cycle',:c,CAST(:j AS jsonb))"), {"o": p.user.org_id, "u": p.user.user_id, "c": cycle_id, "j": json.dumps(dict(r))})
+            await s.execute(text("INSERT INTO audit_logs(org_id,actor_id,action,entity_type,entity_id,after) VALUES (:o,:u,'cycle.activated','goal_cycle',:c,CAST(:j AS jsonb))"), {"o": p.user.org_id, "u": p.user.user_id, "c": cycle_id, "j": json.dumps(dict(r), default=str)})
             job_id = await enqueue_forecast_job(s, cycle_id=cycle_id, kpi_assignment_id=None)
     if not r:
         raise HTTPException(409, "cycle must be published")
     if job_id:
         await notify_forecast_worker([job_id])
-    return dict(r)
+    return {**dict(r), "id": str(r["id"])}
 
 
 @router.post("/{cycle_id}/under-review")
@@ -359,10 +359,10 @@ async def mark_under_review(cycle_id: str, p=Depends(require_perm("cycles", "edi
     async with s.begin():
         r = (await s.execute(text("UPDATE goal_cycles SET status='under_review' WHERE id=:c AND org_id=:o AND status='active' RETURNING id,status"), {"c": cycle_id, "o": p.user.org_id})).mappings().first()
         if r:
-            await s.execute(text("INSERT INTO audit_logs(org_id,actor_id,action,entity_type,entity_id,after) VALUES (:o,:u,'cycle.under_review','goal_cycle',:c,CAST(:j AS jsonb))"), {"o": p.user.org_id, "u": p.user.user_id, "c": cycle_id, "j": json.dumps(dict(r))})
+            await s.execute(text("INSERT INTO audit_logs(org_id,actor_id,action,entity_type,entity_id,after) VALUES (:o,:u,'cycle.under_review','goal_cycle',:c,CAST(:j AS jsonb))"), {"o": p.user.org_id, "u": p.user.user_id, "c": cycle_id, "j": json.dumps(dict(r), default=str)})
     if not r:
         raise HTTPException(409, "cycle must be active")
-    return dict(r)
+    return {**dict(r), "id": str(r["id"])}
 
 
 @router.post("/{cycle_id}/archive")
@@ -371,10 +371,10 @@ async def archive_cycle(cycle_id: str, p=Depends(require_perm("cycles", "edit"))
     async with s.begin():
         r = (await s.execute(text("UPDATE goal_cycles SET status='archived' WHERE id=:c AND org_id=:o AND status='closed' RETURNING id,status"), {"c": cycle_id, "o": p.user.org_id})).mappings().first()
         if r:
-            await s.execute(text("INSERT INTO audit_logs(org_id,actor_id,action,entity_type,entity_id,after) VALUES (:o,:u,'cycle.archived','goal_cycle',:c,CAST(:j AS jsonb))"), {"o": p.user.org_id, "u": p.user.user_id, "c": cycle_id, "j": json.dumps(dict(r))})
+            await s.execute(text("INSERT INTO audit_logs(org_id,actor_id,action,entity_type,entity_id,after) VALUES (:o,:u,'cycle.archived','goal_cycle',:c,CAST(:j AS jsonb))"), {"o": p.user.org_id, "u": p.user.user_id, "c": cycle_id, "j": json.dumps(dict(r), default=str)})
     if not r:
         raise HTTPException(409, "only closed cycles can be archived")
-    return dict(r)
+    return {**dict(r), "id": str(r["id"])}
 
 
 @router.get("/{cycle_id}/assignments")
@@ -500,7 +500,7 @@ async def pending_actuals(cycle_id: str, p=Depends(require_perm("goals", "approv
                 text("""
                     SELECT x.id, x.assignment_id, x.value, x.denominator, x.source, x.evidence, x.entered_at, x.entered_by,
                            eb.name AS entered_by_name,
-                           a.user_id, u.name AS user_name, u.email AS user_email, a.target, a.kpi_snapshot
+                           a.user_id, u.name AS user_name, u.email AS user_email, u.avatar_url AS user_avatar_url, u.role_title AS user_role_title, a.target, a.kpi_snapshot
                     FROM kpi_actuals x
                     JOIN cycle_kpi_assignments a ON a.id = x.assignment_id
                     JOIN goal_cycles c ON c.id = a.cycle_id
@@ -527,7 +527,7 @@ async def list_target_changes(cycle_id: str, p=Depends(require_perm("goals", "vi
         rows = (
             await s.execute(
                 text("""
-                    SELECT r.*, a.user_id, u.name AS user_name, a.target AS current_target, a.kpi_snapshot->>'kpi_name' AS kpi_name,
+                    SELECT r.*, a.user_id, u.name AS user_name, u.avatar_url AS user_avatar_url, u.role_title AS user_role_title, a.target AS current_target, a.kpi_snapshot->>'kpi_name' AS kpi_name,
                            req.name AS requested_by_name, dec.name AS decided_by_name
                     FROM target_change_requests r
                     JOIN cycle_kpi_assignments a ON a.id = r.assignment_id

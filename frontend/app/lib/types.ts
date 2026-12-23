@@ -34,6 +34,8 @@ export type UserProfile = {
   github_connected_at?: string | null;
   roles?: string[];
   role_keys?: string[];
+  primary_role?: 'admin' | 'developer' | 'intern';
+  dashboard_route?: string;
   onboarding_completed?: boolean;
   bio?: string | null;
   skills?: string[];
@@ -62,6 +64,8 @@ export type LastSessionHint = {
   auth_provider?: string | null;
   github_username?: string | null;
   last_route?: string | null;
+  primary_role?: string | null;
+  dashboard_route?: string | null;
   updated_at?: string | null;
 };
 
@@ -164,6 +168,9 @@ export type AttendanceToday = {
   workday_window_end?: string | null;
   segments?: AttendanceSegment[];
   policy: {
+    work_start_time?: string;
+    work_end_time?: string;
+    long_break_seconds?: number | null;
     group_key: string;
     auto_start: boolean;
     overtime_enabled: boolean;

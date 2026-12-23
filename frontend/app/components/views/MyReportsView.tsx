@@ -2,6 +2,7 @@
 import { useEffect, useState } from 'react';
 import { apiFetch, fmtDateTime, fmtShortHours, hasPerm, statusLabel } from '../../lib/api';
 import type { MeResponse } from '../../lib/types';
+import { BarChart } from '../ReportCharts';
 
 type Props = { me: MeResponse | null };
 
@@ -45,6 +46,12 @@ export default function MyReportsView({ me }: Props) {
   useEffect(() => {
     if (me) loadAll();
   }, [me?.user?.user_id]);
+
+  useEffect(() => {
+    const refresh = () => apiFetch<any[]>('/reports/exports').then((ex) => setExportsList(Array.isArray(ex) ? ex : [])).catch(() => {});
+    window.addEventListener('qevn:realtime', refresh);
+    return () => window.removeEventListener('qevn:realtime', refresh);
+  }, []);
 
   async function requestExport() {
     if (!cycleId) return;
@@ -159,6 +166,20 @@ export default function MyReportsView({ me }: Props) {
               </div>
             </section>
 
+            <div className="grid-2">
+              <section className="panel">
+                <BarChart title="KRA attainment (capped %)" unit="%" data={(report.results || []).filter((r: any) => r.level === 'kra' && r.capped_attainment !== null && r.capped_attainment !== undefined).map((r: any) => ({ label: r.label || String(r.ref_id), value: Number(Number(r.capped_attainment).toFixed(1)), sub: statusLabel(r.status) }))} />
+              </section>
+              <section className="panel">
+                <BarChart title="Attendance vs target (hours)" unit="h" data={[
+                  { label: 'Target', value: Number(((report.attendance?.expected_seconds || 0) / 3600).toFixed(1)) },
+                  { label: 'Net worked', value: Number(((report.attendance?.net_seconds || 0) / 3600).toFixed(1)) },
+                  { label: 'Breaks', value: Number(((report.attendance?.break_seconds || 0) / 3600).toFixed(1)) },
+                  { label: 'Overtime', value: Number(((report.attendance?.overtime_seconds || 0) / 3600).toFixed(1)) },
+                ]} />
+              </section>
+            </div>
+
             <section className="panel">
               <div className="panelhead"><div><h2>KRA & KPI Breakdown</h2></div></div>
               {report.results?.length === 0 ? (
@@ -211,7 +232,7 @@ export default function MyReportsView({ me }: Props) {
           {exportsList.length === 0 ? (
             <div className="empty"><b>No export jobs requested yet.</b></div>
           ) : (
-            <table>
+            <div className="tablewrap"><table>
               <thead><tr><th>Type</th><th>Format</th><th>Status</th><th>Requested</th><th>Download</th></tr></thead>
               <tbody>
                 {exportsList.map((j) => (
@@ -228,7 +249,7 @@ export default function MyReportsView({ me }: Props) {
                   </tr>
                 ))}
               </tbody>
-            </table>
+            </table></div>
           )}
         </section>
       ) : (

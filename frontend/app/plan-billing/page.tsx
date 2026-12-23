@@ -1,17 +1,23 @@
 'use client';
 import Link from 'next/link';
 import { useEffect, useState } from 'react';
-import { apiFetch } from '../lib/api';
+import { useRouter } from 'next/navigation';
+import { apiFetch, hasPerm } from '../lib/api';
 import type { MeResponse } from '../lib/types';
 import BillingView from '../components/views/BillingView';
 import QevnBrand from '../components/QevnBrand';
 
 export default function PlanBillingPage() {
+  const router = useRouter();
   const [me, setMe] = useState<MeResponse | null>(null);
 
   useEffect(() => {
-    apiFetch<MeResponse>('/me').then(setMe).catch(() => {});
-  }, []);
+    apiFetch<MeResponse>('/me')
+      .then(setMe)
+      .catch((e: any) => {
+        if (e?.code === 'PASSCODE_REQUIRED') router.replace('/my-dashboard');
+      });
+  }, [router]);
 
   return (
     <div style={{ minHeight: '100vh', background: 'var(--bg)' }}>
@@ -25,7 +31,15 @@ export default function PlanBillingPage() {
         </Link>
       </header>
       <main className="content" style={{ maxWidth: 1040 }}>
-        <BillingView me={me} />
+        {!me ? null : hasPerm(me, 'org', 'edit', ['org_wide']) ? (
+          <BillingView me={me} />
+        ) : (
+          <div className="card" style={{ padding: 32, textAlign: 'center' }}>
+            <h2>403 — Access Restricted</h2>
+            <p className="muted">Plan &amp; Billing is available to workspace administrators only.</p>
+            <Link href="/my-dashboard" className="secondary smallbtn">Back to dashboard</Link>
+          </div>
+        )}
       </main>
     </div>
   );

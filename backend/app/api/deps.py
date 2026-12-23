@@ -34,7 +34,9 @@ async def get_session() -> AsyncIterator[AsyncSession]:
         yield s
 
 
-async def get_principal(request: Request, session: AsyncSession = Depends(get_session)) -> Principal:
+def decode_bearer_claims(request: Request) -> dict:
+    """Verify the RS256 bearer token (iss/aud/exp) and return its claims. Shared by get_principal and the
+    pre-account endpoints that must authenticate an identity before a QEVN user row exists."""
     auth = request.headers.get("authorization", "")
     if not auth.lower().startswith("bearer "):
         raise HTTPException(401, "Missing authentication bearer token.")
@@ -60,6 +62,11 @@ async def get_principal(request: Request, session: AsyncSession = Depends(get_se
             last_err = exc
     if claims is None:
         raise HTTPException(401, "Invalid authentication token.")
+    return claims
+
+
+async def get_principal(request: Request, session: AsyncSession = Depends(get_session)) -> Principal:
+    claims = decode_bearer_claims(request)
     async with session.begin():
         u = (await session.execute(text("SELECT id,org_id,department_id,team_id,manager_id,status FROM users WHERE auth_subject=:s"), {"s": claims["sub"]})).mappings().first()
     if not u and claims.get("email_verified") is True and claims.get("email"):

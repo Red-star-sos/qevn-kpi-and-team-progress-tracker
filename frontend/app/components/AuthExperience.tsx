@@ -67,6 +67,8 @@ function PasswordStrength({ password }: { password: string }) {
   );
 }
 
+const DASHBOARD_ROUTES = ['/admin-dashboard', '/developer-dashboard', '/intern-dashboard'];
+
 function safeRoute(path: string | null | undefined): string {
   if (typeof path === 'string' && path.startsWith('/') && !path.startsWith('//') && path !== '/login' && path !== '/signup') {
     return path;
@@ -121,9 +123,11 @@ export default function AuthExperience({ initialTab = 'login', session: propSess
   const [suEmail, setSuEmail] = useState('');
   const [suPassword, setSuPassword] = useState('');
   const [showSuPw, setShowSuPw] = useState(false);
-  const [suRoleTitle, setSuRoleTitle] = useState('');
+  const [suConfirm, setSuConfirm] = useState('');
+  const [suPasscode, setSuPasscode] = useState('');
+  const [showSuPasscode, setShowSuPasscode] = useState(false);
   const [suTimezone, setSuTimezone] = useState('Asia/Kolkata');
-  const [suOrgName, setSuOrgName] = useState('');
+  const [signupDone, setSignupDone] = useState<{ label: string; route: string } | null>(null);
 
   // Dev-only tools (rendered only when QEVN_ENV=local & QEVN_LOCAL_DEV_AUTH=true)
   const [showDevDrawer, setShowDevDrawer] = useState(false);
@@ -218,7 +222,15 @@ export default function AuthExperience({ initialTab = 'login', session: propSess
     await fetch('/api/session?forget=1', { method: 'DELETE' }).catch(() => {});
   }
 
-  async function finishLogin(hint?: LastSessionHint | null, onboardingCompleted?: boolean) {
+  function roleRoute(dashboardRoute?: string | null, hint?: LastSessionHint | null): string {
+    const home = dashboardRoute && DASHBOARD_ROUTES.includes(dashboardRoute) ? dashboardRoute : '/my-dashboard';
+    // Respect ?next= / last route only when it is not another role's dashboard.
+    const wanted = safeRoute(nextDest !== '/my-dashboard' ? nextDest : hint?.last_route);
+    if (wanted === '/my-dashboard' || (DASHBOARD_ROUTES.includes(wanted) && wanted !== home)) return home;
+    return wanted;
+  }
+
+  async function finishLogin(hint?: LastSessionHint | null, onboardingCompleted?: boolean, dashboardRoute?: string | null) {
     if (hint) persistClientHint(hint);
     if (onAuthenticated) {
       await onAuthenticated();
@@ -228,7 +240,7 @@ export default function AuthExperience({ initialTab = 'login', session: propSess
       router.replace('/onboarding');
       return;
     }
-    router.replace(safeRoute(hint?.last_route || nextDest));
+    router.replace(roleRoute(dashboardRoute, hint));
   }
 
   async function handleSocialSignIn(provider: 'google' | 'github') {
@@ -249,7 +261,7 @@ export default function AuthExperience({ initialTab = 'login', session: propSess
     try {
       const res = await authClient.signIn.social({
         provider,
-        callbackURL: nextDest || '/my-dashboard',
+        callbackURL: nextDest && !['/onboarding', '/profile'].includes(nextDest) ? nextDest : '/my-dashboard',
       });
       if (res?.error) {
         throw new Error(res.error.message || `Could not start ${provider} sign-in.`);
@@ -323,16 +335,26 @@ export default function AuthExperience({ initialTab = 'login', session: propSess
       }).catch(() => {});
       const meRes = await fetch('/api/backend/me', { cache: 'no-store' }).catch(() => null);
       const meJson = meRes && meRes.ok ? await meRes.json().catch(() => null) : null;
+      const needsPasscode = meRes?.status === 403;
       const hint: LastSessionHint = {
         name: meJson?.user?.name || res?.data?.user?.name || cleanEmail.split('@')[0],
         email: cleanEmail,
         avatar_url: meJson?.user?.avatar_url || res?.data?.user?.image || null,
         auth_provider: 'email-otp',
         github_username: meJson?.user?.github_username || null,
-        last_route: meJson?.user?.preferences?.last_route || nextDest,
+        last_route: needsPasscode ? '/my-dashboard' : (meJson?.user?.dashboard_route || meJson?.user?.preferences?.last_route || nextDest),
         updated_at: new Date().toISOString(),
       };
-      await finishLogin(hint, meJson?.user?.onboarding_completed);
+      if (needsPasscode) {
+        persistClientHint(hint);
+        if (onAuthenticated) {
+          await onAuthenticated();
+        } else {
+          router.replace('/my-dashboard');
+        }
+        return;
+      }
+      await finishLogin(hint, meJson?.user?.onboarding_completed, meJson?.user?.dashboard_route);
     } catch (e: any) {
       setErr(e.message || 'OTP verification failed.');
     } finally {
@@ -353,7 +375,13 @@ export default function AuthExperience({ initialTab = 'login', session: propSess
       });
       const j = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(j.error || 'Authentication failed.');
-      await finishLogin(j.last_session_hint || null, j.user?.onboarding_completed);
+      if (payload.mode === 'signup' && j.detected_role_label) {
+        setSignupDone({ label: j.detected_role_label, route: j.dashboard_route || j.user?.dashboard_route || '/my-dashboard' });
+        persistClientHint(j.last_session_hint || null);
+        setTimeout(() => finishLogin(j.last_session_hint || null, j.user?.onboarding_completed, j.dashboard_route || j.user?.dashboard_route), 1600);
+        return;
+      }
+      await finishLogin(j.last_session_hint || null, j.user?.onboarding_completed, j.user?.dashboard_route);
     } catch (e: any) {
       setErr(e.message || 'Authentication failed.');
     } finally {
@@ -367,13 +395,13 @@ export default function AuthExperience({ initialTab = 'login', session: propSess
       setErr('Enter your password.');
       return;
     }
-    if (!loginEmail.trim() && !session.local_dev_auth) {
+    if (!loginEmail.trim()) {
       setErr('Enter both your work email and password.');
       return;
     }
     await submitPostSession({
       mode: 'login',
-      email: loginEmail.trim() || null,
+      email: loginEmail.trim(),
       password: loginPassword,
     });
   }
@@ -388,15 +416,22 @@ export default function AuthExperience({ initialTab = 'login', session: propSess
       setErr('Password must be at least 8 characters.');
       return;
     }
+    if (suPassword !== suConfirm) {
+      setErr('Passwords do not match.');
+      return;
+    }
+    if (!suPasscode.trim()) {
+      setErr('Enter your registration passcode.');
+      return;
+    }
     await submitPostSession({
       mode: 'signup',
       name: suName.trim(),
       email: suEmail.trim(),
       password: suPassword,
-      role_title: suRoleTitle.trim() || null,
+      confirm_password: suConfirm,
+      passcode: suPasscode.trim(),
       timezone: suTimezone,
-      workspace_mode: suOrgName.trim() ? 'create' : 'join',
-      org_name: suOrgName.trim() || null,
     });
   }
 
@@ -509,8 +544,8 @@ export default function AuthExperience({ initialTab = 'login', session: propSess
             <h1 style={{ fontSize: 21, margin: 0 }}>{authTab === 'login' ? 'Welcome back to QEVN' : 'Create your QEVN account'}</h1>
             <p style={{ marginTop: 4, marginBottom: 0, fontSize: 13, color: 'var(--muted)' }}>
               {authTab === 'login'
-                ? 'Sign in with password, 6-digit Email OTP, Google, or GitHub.'
-                : 'Create your account with password, Google, GitHub, or Email OTP.'}
+                ? 'Sign in with your email and password.'
+                : 'Create your account with your registration passcode. Your role is detected automatically.'}
             </p>
           </div>
 
@@ -563,12 +598,12 @@ export default function AuthExperience({ initialTab = 'login', session: propSess
           {infoMsg && <div className="hint" style={{ marginBottom: 0 }}><span>{infoMsg}</span></div>}
 
           {/* Real Social OAuth 2.0 Providers (Better Auth) */}
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: authTab === 'login' ? '1fr 1fr' : '1fr', gap: 8 }}>
             <button type="button" className="google-btn" disabled={busy} onClick={() => handleSocialSignIn('google')}>
               <GoogleMark />
               <span>Google</span>
             </button>
-            <button
+            {authTab === 'login' && <button
               type="button"
               className="google-btn"
               disabled={busy}
@@ -577,7 +612,7 @@ export default function AuthExperience({ initialTab = 'login', session: propSess
             >
               <GitHubMark />
               <span>GitHub</span>
-            </button>
+            </button>}
           </div>
 
           {configNotice && (
@@ -835,12 +870,37 @@ export default function AuthExperience({ initialTab = 'login', session: propSess
                     <PasswordStrength password={suPassword} />
                   </label>
                   <label className="field">
-                    <span>Organization name <span style={{ color: 'var(--muted)', fontWeight: 400 }}>(optional — creates a new workspace)</span></span>
-                    <input value={suOrgName} onChange={(e) => setSuOrgName(e.target.value)} placeholder="Acme People Ops" />
+                    <span>Confirm password</span>
+                    <input
+                      type={showSuPw ? 'text' : 'password'}
+                      value={suConfirm}
+                      onChange={(e) => setSuConfirm(e.target.value)}
+                      placeholder="Re-enter your password"
+                      autoComplete="new-password"
+                      required
+                      minLength={8}
+                    />
+                    {suConfirm && suConfirm !== suPassword && (
+                      <span role="alert" style={{ color: '#b42318', fontSize: 11.5 }}>Passwords do not match.</span>
+                    )}
                   </label>
                   <label className="field">
-                    <span>Role title <span style={{ color: 'var(--muted)', fontWeight: 400 }}>(optional)</span></span>
-                    <input value={suRoleTitle} onChange={(e) => setSuRoleTitle(e.target.value)} placeholder="Developer / Intern" />
+                    <span>Registration passcode</span>
+                    <div className="pw-wrap">
+                      <input
+                        type={showSuPasscode ? 'text' : 'password'}
+                        value={suPasscode}
+                        onChange={(e) => setSuPasscode(e.target.value)}
+                        placeholder="Enter your passcode"
+                        autoComplete="off"
+                        required
+                        maxLength={64}
+                      />
+                      <button type="button" className="pw-eye" onClick={() => setShowSuPasscode((v) => !v)} aria-label={showSuPasscode ? 'Hide passcode' : 'Show passcode'}>
+                        <span className="material-symbols-outlined" style={{ fontSize: 18 }}>{showSuPasscode ? 'visibility_off' : 'visibility'}</span>
+                      </button>
+                    </div>
+                    <span style={{ color: 'var(--muted)', fontSize: 11.5 }}>Your passcode automatically determines your role — do not share admin codes.</span>
                   </label>
                   <label className="field">
                     <span>Timezone</span>
@@ -856,9 +916,14 @@ export default function AuthExperience({ initialTab = 'login', session: propSess
                     <input type="checkbox" checked={rememberMe} onChange={(e) => setRememberMe(e.target.checked)} />
                     <span>Remember session on this device (30d)</span>
                   </label>
-                  <button type="submit" className="primary" style={{ minHeight: 46 }} disabled={busy}>
+                  {signupDone && (
+                    <div className="hint" role="status" style={{ marginBottom: 0 }}>
+                      <span>Account created! Detected Role: <strong>{signupDone.label}</strong>. Redirecting to your dashboard…</span>
+                    </div>
+                  )}
+                  <button type="submit" className="primary" style={{ minHeight: 46 }} disabled={busy || !!signupDone}>
                     <span className="material-symbols-outlined" aria-hidden="true" style={{ fontSize: 19 }}>person_add</span>
-                    <span>{busy ? 'Creating workspace…' : 'Create Account & Start Timer'}</span>
+                    <span>{busy ? 'Creating account…' : 'Create Account'}</span>
                   </button>
                 </form>
               )}

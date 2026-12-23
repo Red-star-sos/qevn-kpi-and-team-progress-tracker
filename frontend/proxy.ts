@@ -3,6 +3,10 @@ import { NextRequest, NextResponse } from 'next/server';
 
 const PROTECTED_PREFIXES = [
   '/my-dashboard',
+  '/admin-dashboard',
+  '/developer-dashboard',
+  '/intern-dashboard',
+  '/system-settings',
   '/my-tasks',
   '/my-goals',
   '/my-attendance',
@@ -41,6 +45,10 @@ export function proxy(request: NextRequest) {
 export const config = {
   matcher: [
     '/my-dashboard/:path*',
+    '/admin-dashboard/:path*',
+    '/developer-dashboard/:path*',
+    '/intern-dashboard/:path*',
+    '/system-settings/:path*',
     '/my-tasks/:path*',
     '/my-goals/:path*',
     '/my-attendance/:path*',

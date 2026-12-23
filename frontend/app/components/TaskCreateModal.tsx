@@ -10,7 +10,7 @@ type Props = {
   cycles?: Array<{ id: string; name: string; status: string }>;
   defaultOwnerId?: string;
   onClose: () => void;
-  onCreated: (res?: { notifiedCount?: number; message?: string }) => void;
+  onCreated: (res?: { notifiedCount?: number; message?: string; taskId?: string }) => void;
 };
 
 export default function TaskCreateModal({ mode, people: propPeople = [], teams: propTeams = [], cycles: propCycles = [], defaultOwnerId, onClose, onCreated }: Props) {
@@ -188,6 +188,7 @@ export default function TaskCreateModal({ mode, people: propPeople = [], teams: 
           },
         });
         onCreated({
+          taskId: res?.id,
           notifiedCount: res?.notified_count || 0,
           message: asDraft
             ? `Draft "${title}" saved.`

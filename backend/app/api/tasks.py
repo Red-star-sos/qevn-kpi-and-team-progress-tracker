@@ -7,6 +7,7 @@ import json
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import text
+from app.services.audit import audit
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import get_principal, get_session, idempotency_key, require_perm
 from app.domain.rbac import Forbidden, UserCtx, allows, require
@@ -341,7 +342,7 @@ async def list_tasks(
             await s.execute(
                 text(f"""
                     SELECT t.id, t.title, t.description, t.status, t.priority, t.category, t.tags,
-                           t.primary_owner_id, po.name AS owner_name, po.employment_type AS owner_employment_type, po.role_title AS owner_role_title,
+                           t.primary_owner_id, po.name AS owner_name, po.avatar_url AS owner_avatar_url, (SELECT max(ev.occurred_at) FROM task_events ev WHERE ev.task_id = t.id AND ev.to_status = 'submitted_for_review') AS submitted_at, po.employment_type AS owner_employment_type, po.role_title AS owner_role_title,
                            t.original_assignee_id, oa.name AS original_assignee_name,
                            t.team_queue_id, tm.name AS team_name,
                            t.due_at, t.no_deadline_reason, t.start_at,
@@ -911,6 +912,7 @@ async def task_comment(task_id: str, b: CommentBody, p=Depends(get_principal), s
         except Forbidden:
             raise HTTPException(404)
         r = (await s.execute(text("INSERT INTO task_events(task_id,actor_id,type,payload) VALUES (:t,:u,'comment',CAST(:p AS jsonb)) RETURNING id,occurred_at"), {"t": task_id, "u": p.user.user_id, "p": json.dumps({"body": b.body})})).mappings().one()
+        await audit(s, p.user.org_id, p.user.user_id, "task.commented", "task", task_id, {"event_id": r["id"], "length": len(b.body)})
     return {"id": r["id"], "occurred_at": r["occurred_at"]}
 
 
@@ -943,7 +945,7 @@ async def reassign_task(task_id: str, b: ReassignBody, key: str = Depends(idempo
             raise HTTPException(404)
         old = t["primary_owner_id"]
         new_due = b.due_at if b.due_at is not None else t["due_at"]
-        await s.execute(text("UPDATE tasks SET primary_owner_id=:u,due_at=:d,no_deadline_reason=CASE WHEN :d IS NULL THEN no_deadline_reason ELSE NULL END,row_version=row_version+1 WHERE id=:t"), {"u": b.owner_id, "d": new_due, "t": task_id})
+        await s.execute(text("UPDATE tasks SET primary_owner_id=:u,due_at=CAST(:d AS timestamptz),no_deadline_reason=CASE WHEN CAST(:d AS timestamptz) IS NULL THEN no_deadline_reason ELSE NULL END,row_version=row_version+1 WHERE id=:t"), {"u": b.owner_id, "d": new_due, "t": task_id})
         await s.execute(text("INSERT INTO task_events(task_id,actor_id,type,payload) VALUES (:t,:a,'reassigned',CAST(:p AS jsonb))"), {"t": task_id, "a": p.user.user_id, "p": json.dumps({"from_owner": str(old) if old else None, "to_owner": b.owner_id, "due_at": new_due, "reason": b.reason}, default=str)})
         await s.execute(text("INSERT INTO audit_logs(org_id,actor_id,action,entity_type,entity_id,before,after,reason) VALUES (:o,:a,'task.reassigned','task',:t,CAST(:b AS jsonb),CAST(:n AS jsonb),:r)"), {"o": p.user.org_id, "a": p.user.user_id, "t": task_id, "b": json.dumps({"owner": str(old) if old else None, "due_at": t["due_at"]}, default=str), "n": json.dumps({"owner": b.owner_id, "due_at": new_due}, default=str), "r": b.reason})
         actor_name = (await s.execute(text("SELECT name FROM users WHERE id=:u"), {"u": p.user.user_id})).scalar() or "Manager"
@@ -1061,6 +1063,8 @@ async def archive_task(task_id: str, p=Depends(require_perm("tasks", "delete")),
         except Forbidden:
             raise HTTPException(404)
         r = (await s.execute(text("UPDATE tasks SET archived_at=clock_timestamp(),row_version=row_version+1 WHERE id=:i AND org_id=:o AND status IN ('accepted_completed','cancelled') RETURNING id"), {"i": task_id, "o": p.user.org_id})).scalar()
+        if r:
+            await audit(s, p.user.org_id, p.user.user_id, "task.archived", "task", task_id, {"status": t["status"]})
     if not r:
         raise HTTPException(409, "only completed or cancelled tasks can be archived")
     return {"ok": True}

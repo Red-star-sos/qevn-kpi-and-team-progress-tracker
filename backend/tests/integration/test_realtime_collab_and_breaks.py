@@ -270,7 +270,8 @@ async def test_github_project_process_analytics_team_tracker_and_break_chat(coll
         "_fetch_gh_user",
         lambda username: {"login": username, "avatar_url": f"https://avatars.githubusercontent.com/{username}", "html_url": f"https://github.com/{username}"},
     )
-    now_iso = "2026-12-15T06:00:00Z"
+    from datetime import datetime as _dt, timezone as _tz
+    now_iso = _dt.now(_tz.utc).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")   # must sit inside the 7-day analytics window
     monkeypatch.setattr(
         gh_sync,
         "fetch_github_sync_sync",
@@ -406,7 +407,8 @@ async def test_github_project_process_analytics_team_tracker_and_break_chat(coll
             "name": "Zoe NewIntern",
             "email": su_email,
             "password": "SignupPass123!",
-            "role_title": "QA Intern",
+            "confirm_password": "SignupPass123!",
+            "passcode": "003",
             "org_id": ids["org"],
             "device_id": "tab-su-1",
         },
@@ -440,7 +442,8 @@ async def test_dedicated_github_connect_webhook_and_admin_only_analytics(collab_
     from app.services import github_sync as gh_sync
 
     ids = collab_env
-    now_iso = "2026-12-15T06:30:00Z"
+    from datetime import datetime as _dt2, timezone as _tz2
+    now_iso = _dt2.now(_tz2.utc).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")   # keep inside the 7-day analytics window
     monkeypatch.setattr(
         reports_mod,
         "_fetch_gh_user",

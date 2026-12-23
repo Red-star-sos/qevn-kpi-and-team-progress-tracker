@@ -1,12 +1,14 @@
 'use client';
 import { useEffect, useState } from 'react';
-import { apiFetch, fmtDateTime, fmtShortHours, hasPerm, statusLabel } from '../../lib/api';
+import { apiFetch, fmtDateTime, fmtShortHours, getDeviceId, hasPerm, statusLabel } from '../../lib/api';
+import { BarChart } from '../ReportCharts';
+import ReportUploadPanel from '../ReportUploadPanel';
 import type { MeResponse } from '../../lib/types';
 
 type Props = { me: MeResponse | null };
 
 export default function ReportsAuditView({ me }: Props) {
-  const [tab, setTab] = useState<'overview' | 'exports' | 'audit'>('overview');
+  const [tab, setTab] = useState<'upload' | 'overview' | 'exports' | 'audit'>('overview');
   const [cycles, setCycles] = useState<any[]>([]);
   const [cycleId, setCycleId] = useState('');
   const [scope, setScope] = useState<'self' | 'team' | 'department' | 'org'>('org');
@@ -19,6 +21,11 @@ export default function ReportsAuditView({ me }: Props) {
   const [auditSearch, setAuditSearch] = useState('');
   const [auditEntity, setAuditEntity] = useState('');
   const [auditOffset, setAuditOffset] = useState(0);
+  const [auditAction, setAuditAction] = useState('');
+  const [auditActor, setAuditActor] = useState('');
+  const [auditFrom, setAuditFrom] = useState('');
+  const [auditTo, setAuditTo] = useState('');
+  const [people, setPeople] = useState<any[]>([]);
   const [publishUser, setPublishUser] = useState<any>(null);
   const [pubComment, setPubComment] = useState('');
   const [pubRecs, setPubRecs] = useState('');
@@ -59,7 +66,14 @@ export default function ReportsAuditView({ me }: Props) {
 
   useEffect(() => {
     init();
+    if (hasPerm(me, 'org', 'view', ['org_wide'])) apiFetch<any>('/admin/organization').then((o) => setPeople(o?.people || [])).catch(() => {});
   }, [me?.user?.user_id]);
+
+  useEffect(() => {
+    const refresh = () => apiFetch<any[]>('/reports/exports').then((ex) => setExportsList(Array.isArray(ex) ? ex : [])).catch(() => {});
+    window.addEventListener('qevn:realtime', refresh);
+    return () => window.removeEventListener('qevn:realtime', refresh);
+  }, []);
 
   async function loadOverview(cid: string, scp: string) {
     if (!cid || !canViewReports) return;
@@ -79,6 +93,10 @@ export default function ReportsAuditView({ me }: Props) {
       const qs = new URLSearchParams({ limit: '50', offset: String(off) });
       if (auditSearch.trim()) qs.set('q', auditSearch.trim());
       if (auditEntity) qs.set('entity_type', auditEntity);
+      if (auditAction.trim()) qs.set('action', auditAction.trim());
+      if (auditActor) qs.set('actor_id', auditActor);
+      if (auditFrom) qs.set('from_date', auditFrom);
+      if (auditTo) qs.set('to_date', auditTo);
       const res = await apiFetch(`/audit?${qs.toString()}`);
       setAuditItems(res.items || []);
       setAuditTotal(res.total || 0);
@@ -129,6 +147,24 @@ export default function ReportsAuditView({ me }: Props) {
     }
   }
 
+  async function exportAudit(format: 'csv' | 'pdf') {
+    setErr('');
+    try {
+      const qs = new URLSearchParams({ format });
+      if (auditSearch.trim()) qs.set('q', auditSearch.trim());
+      if (auditEntity) qs.set('entity_type', auditEntity);
+      if (auditAction.trim()) qs.set('action', auditAction.trim());
+      if (auditActor) qs.set('actor_id', auditActor);
+      if (auditFrom) qs.set('from_date', auditFrom);
+      if (auditTo) qs.set('to_date', auditTo);
+      const res = await fetch(`/api/backend/audit/export?${qs}`, { cache: 'no-store', headers: { 'X-Device-Id': getDeviceId() } });
+      if (!res.ok) { const j = await res.json().catch(() => null); throw new Error(typeof j?.detail === 'string' ? j.detail : `Export failed (${res.status})`); }
+      const url = URL.createObjectURL(await res.blob());
+      const a = document.createElement('a'); a.href = url; a.download = `qevn-audit-log.${format}`; a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+    } catch (e: any) { setErr(e.message); }
+  }
+
   async function downloadJob(id: string) {
     try {
       const res = await apiFetch<{ download_url: string }>(`/reports/exports/${id}/download-link`);
@@ -162,6 +198,7 @@ export default function ReportsAuditView({ me }: Props) {
   return (
     <>
       <div className="tabs">
+        {canViewReports && <button className={`tab ${tab === 'upload' ? 'active' : ''}`} onClick={() => setTab('upload')}>Upload &amp; Analyze (CSV / PDF)</button>}
         {canViewReports && <button className={`tab ${tab === 'overview' ? 'active' : ''}`} onClick={() => setTab('overview')}>Scoped Overview Report</button>}
         {canViewReports && <button className={`tab ${tab === 'exports' ? 'active' : ''}`} onClick={() => setTab('exports')}>Export Jobs ({exportsList.length})</button>}
         {canAudit && <button className={`tab ${tab === 'audit' ? 'active' : ''}`} onClick={() => setTab('audit')}>Audit Log ({auditTotal})</button>}
@@ -169,6 +206,8 @@ export default function ReportsAuditView({ me }: Props) {
 
       {err && <div className="errorbox" role="alert"><span>{err}</span><button onClick={() => setErr('')}>×</button></div>}
       {notice && <div className="hint"><span>{notice}</span><button className="secondary smallbtn" onClick={() => setNotice('')}>Dismiss</button></div>}
+
+      {tab === 'upload' && canViewReports && <ReportUploadPanel me={me} canCreate={hasPerm(me, 'reports', 'create')} canExport={hasPerm(me, 'reports', 'export')} />}
 
       {tab === 'overview' && canViewReports && (
         <>
@@ -213,6 +252,11 @@ export default function ReportsAuditView({ me }: Props) {
                 <article className="stat"><span>Avg completeness</span><b>{Number(overview.completeness || 0).toFixed(0)}%</b><small>{overview.formula}</small></article>
                 <article className="stat"><span>Task health</span><b>{overview.tasks?.accepted ?? 0} accepted</b><small>Open: {overview.tasks?.open ?? 0} · Overdue: {overview.tasks?.overdue ?? 0} · In review: {overview.tasks?.in_review ?? 0}</small></article>
                 <article className="stat"><span>Attendance overview</span><b>{overview.attendance?.target_met ?? 0} met days</b><small>Avg net: {fmtShortHours(overview.attendance?.avg_net_seconds)} · Exceptions: {overview.attendance?.exceptions ?? 0}</small></article>
+              </div>
+
+              <div className="grid-2">
+                <section className="panel"><BarChart title="Overall score by person (%)" unit="%" data={(overview.person_summaries || []).filter((x: any) => x.overall_score !== null).map((x: any) => ({ label: x.name, value: Number(Number(x.overall_score).toFixed(1)), sub: `completeness ${Number(x.completeness || 0).toFixed(0)}%` }))} /></section>
+                <section className="panel"><BarChart title="Net attendance hours by person" unit="h" data={(overview.person_summaries || []).map((x: any) => ({ label: x.name, value: Number(((x.net_seconds || 0) / 3600).toFixed(1)), sub: `${x.target_met_days} target-met day(s)` }))} /></section>
               </div>
 
               <section className="panel">
@@ -294,8 +338,14 @@ export default function ReportsAuditView({ me }: Props) {
               <option value="role">role</option>
               <option value="user">user</option>
               <option value="export_job">export_job</option>
+              {['check_in', 'shared_feedback', 'manager_note', 'blocker_escalation', 'eod_update', 'collab_message', 'collab_file', 'report_upload', 'role_passcode', 'workspace', 'cycle', 'task_evidence', 'audit_log'].map((e) => <option key={e} value={e}>{e}</option>)}
             </select>
+            <input value={auditAction} onChange={(e) => setAuditAction(e.target.value)} placeholder="Action contains…" style={{ maxWidth: 170 }} />
+            {people.length > 0 && <select value={auditActor} onChange={(e) => setAuditActor(e.target.value)} aria-label="Actor"><option value="">All actors</option>{people.map((p: any) => <option key={p.id} value={p.id}>{p.name}</option>)}</select>}
+            <label>From <input type="date" value={auditFrom} onChange={(e) => setAuditFrom(e.target.value)} /></label>
+            <label>To <input type="date" value={auditTo} onChange={(e) => setAuditTo(e.target.value)} /></label>
             <button className="secondary smallbtn" onClick={() => loadAudit(0)}>Filter</button>
+            {hasPerm(me, 'audit', 'export', ['org_wide']) && <><button className="secondary smallbtn" onClick={() => exportAudit('csv')}>Export Audit CSV</button><button className="secondary smallbtn" onClick={() => exportAudit('pdf')}>Export Audit PDF</button></>}
           </div>
           <div className="tablewrap">
             <table>

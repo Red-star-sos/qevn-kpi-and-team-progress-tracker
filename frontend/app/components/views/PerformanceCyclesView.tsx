@@ -1,11 +1,15 @@
 'use client';
 import { useEffect, useState } from 'react';
 import { apiFetch, hasPerm, statusLabel } from '../../lib/api';
+import Skeleton from '../Skeleton';
 import type { MeResponse } from '../../lib/types';
+import ConfirmDialog from '../ConfirmDialog';
 
 type Props = { me: MeResponse | null };
 
 export default function PerformanceCyclesView({ me }: Props) {
+  const [firstLoad, setFirstLoad] = useState(true);
+  const [ask, setAsk] = useState<null | { title: string; message?: string; confirmLabel?: string; danger?: boolean; reasonLabel?: string; reasonRequired?: boolean; run: (reason: string) => void | Promise<void> }>(null);
   const [cycles, setCycles] = useState<any[]>([]);
   const [selectedId, setSelectedId] = useState('');
   const [detail, setDetail] = useState<any>(null);
@@ -100,7 +104,8 @@ export default function PerformanceCyclesView({ me }: Props) {
   }
 
   useEffect(() => {
-    loadCycles();
+    if (!me) return;
+    Promise.resolve(loadCycles()).finally(() => setFirstLoad(false));
   }, [me?.user?.user_id]);
 
   useEffect(() => {
@@ -128,9 +133,13 @@ export default function PerformanceCyclesView({ me }: Props) {
     }
   }
 
-  async function cycleAction(action: 'publish' | 'activate' | 'under-review' | 'close' | 'archive') {
+  function cycleAction(action: 'publish' | 'activate' | 'under-review' | 'close' | 'archive') {
     if (!detail) return;
-    if (!window.confirm(`Proceed with "${action}" on cycle "${detail.cycle.name}"?`)) return;
+    setAsk({ title: `Proceed with "${action}"?`, message: `This changes the lifecycle state of cycle "${detail.cycle.name}".`, confirmLabel: `Yes, ${action}`, danger: action === 'close' || action === 'archive', run: () => runCycleAction(action) });
+  }
+
+  async function runCycleAction(action: 'publish' | 'activate' | 'under-review' | 'close' | 'archive') {
+    if (!detail) return;
     setBusy(true);
     setErr('');
     setMissingOnClose([]);
@@ -170,10 +179,13 @@ export default function PerformanceCyclesView({ me }: Props) {
     }
   }
 
-  async function recordException(assignmentId: string) {
+  function recordException(assignmentId: string) {
     if (!detail) return;
-    const reason = window.prompt('Reason for closing without an approved actual for this KPI assignment:');
-    if (!reason || reason.trim().length < 3) return;
+    setAsk({ title: 'Close without an approved actual', reasonLabel: 'Reason for closing without an approved actual for this KPI assignment', reasonRequired: true, confirmLabel: 'Record exception', run: (r) => doRecordException(assignmentId, r) });
+  }
+
+  async function doRecordException(assignmentId: string, reason: string) {
+    if (!detail || reason.trim().length < 3) return;
     setBusy(true);
     try {
       await apiFetch(`/cycles/${detail.cycle.id}/exceptions`, {
@@ -190,10 +202,13 @@ export default function PerformanceCyclesView({ me }: Props) {
     }
   }
 
-  async function createPostCloseRevision() {
+  function createPostCloseRevision() {
     if (!detail) return;
-    const reason = window.prompt('Audit reason for post-close revision:');
-    if (!reason || reason.trim().length < 3) return;
+    setAsk({ title: 'Create post-close revision', reasonLabel: 'Audit reason for post-close revision', reasonRequired: true, confirmLabel: 'Create revision', run: (r) => doPostCloseRevision(r) });
+  }
+
+  async function doPostCloseRevision(reason: string) {
+    if (!detail || reason.trim().length < 3) return;
     setBusy(true);
     try {
       const res = await apiFetch(`/cycles/${detail.cycle.id}/revisions?reason=${encodeURIComponent(reason.trim())}`, { method: 'POST' });
@@ -209,10 +224,12 @@ export default function PerformanceCyclesView({ me }: Props) {
   const cyc = detail?.cycle;
   const canManage = hasPerm(me, 'cycles', 'edit', ['org_wide']) || hasPerm(me, 'cycles', 'approve', ['org_wide']);
 
+  if (firstLoad) return <Skeleton rows={5} label="Loading" />;
   return (
     <>
       {err && <div className="errorbox" role="alert"><span>{err}</span><button onClick={() => setErr('')}>×</button></div>}
       {notice && <div className="hint"><span>{notice}</span><button className="secondary smallbtn" onClick={() => setNotice('')}>Dismiss</button></div>}
+      {ask && <ConfirmDialog title={ask.title} message={ask.message} confirmLabel={ask.confirmLabel} danger={ask.danger} reasonLabel={ask.reasonLabel} reasonRequired={ask.reasonRequired} onCancel={() => setAsk(null)} onConfirm={async (r) => { const a = ask; setAsk(null); await a.run(r); }} />}
 
       <div className="grid-2" style={{ gridTemplateColumns: '0.75fr 1.6fr' }}>
         <section className="panel">

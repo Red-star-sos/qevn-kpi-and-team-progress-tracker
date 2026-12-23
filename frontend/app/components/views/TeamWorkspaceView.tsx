@@ -1,15 +1,21 @@
 'use client';
 import { useEffect, useState } from 'react';
 import { apiFetch, fmtDateTime, fmtSeconds, fmtShortHours, hasPerm, statusLabel } from '../../lib/api';
+import Skeleton from '../Skeleton';
 import type { HealthReportResponse, MeResponse, TaskItem, TeamTrackerMember } from '../../lib/types';
 import ForecastDrawer from '../ForecastDrawer';
 import StatusChip from '../StatusChip';
 import TaskCreateModal from '../TaskCreateModal';
 import TaskDetailModal from '../TaskDetailModal';
+import Employee360 from '../Employee360';
+import { EodFeed } from '../EodActivity';
+import InformMailModal from '../InformMailModal';
 
 type Props = { me: MeResponse | null };
 
 export default function TeamWorkspaceView({ me }: Props) {
+  const [mailTo, setMailTo] = useState<{ name: string; email: string } | null>(null);
+  const [profile, setProfile] = useState<{ id: string; name: string; email: string } | null>(null);
   const [tab, setTab] = useState<'tasks' | 'tracker' | 'health' | 'attendance' | 'checkins' | 'escalations'>('tracker');
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [tracker, setTracker] = useState<TeamTrackerMember[]>([]);
@@ -311,7 +317,7 @@ export default function TeamWorkspaceView({ me }: Props) {
             </div>
           </div>
           {loading ? (
-            <div className="empty"><b>Loading team tasks...</b></div>
+            <Skeleton rows={4} label="Loading team tasks" />
           ) : tasks.length === 0 ? (
             <div className="empty"><b>No tasks in your team scope.</b></div>
           ) : (
@@ -347,7 +353,7 @@ export default function TeamWorkspaceView({ me }: Props) {
             <div className="empty"><b>No team attendance records visible.</b></div>
           ) : (
             <table>
-              <thead><tr><th>Person</th><th>Role / Team</th><th>Status</th><th>Net Time</th><th>Break</th><th>Exceptions</th></tr></thead>
+              <thead><tr><th>Person</th><th>Role / Team</th><th>Status</th><th>Net Time</th><th>Break</th><th>Exceptions</th><th></th></tr></thead>
               <tbody>
                 {teamAtt.map((a) => (
                   <tr key={a.user_id}>
@@ -364,6 +370,10 @@ export default function TeamWorkspaceView({ me }: Props) {
                     <td>{fmtSeconds(a.net_seconds)} / {fmtSeconds(a.target_seconds)}</td>
                     <td>{fmtSeconds(a.break_seconds)}</td>
                     <td>{(a.exception_flags || []).join(', ') || '—'}</td>
+                    <td style={{ whiteSpace: 'nowrap' }}>
+                      <button type="button" className="secondary smallbtn" onClick={() => setProfile({ id: a.user_id, name: a.name, email: a.email })}>360 View</button>{' '}
+                      <button type="button" className="secondary smallbtn" onClick={() => setMailTo({ name: a.name, email: a.email })}>Inform via Mail</button>
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -587,6 +597,22 @@ export default function TeamWorkspaceView({ me }: Props) {
       {forecastAssId && (
         <ForecastDrawer assignmentId={forecastAssId} onClose={() => setForecastAssId(null)} />
       )}
+      <div style={{ marginTop: 16 }}><EodFeed title="Team activity updates" limit={10} /></div>
+      {profile && (
+        <div className="modalback" onClick={() => setProfile(null)}>
+          <section className="panel modal wide" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+            <div className="panelhead">
+              <div><h2>{profile.name}</h2><p>{profile.email}</p></div>
+              <div className="btn-row">
+                <button className="secondary smallbtn" onClick={() => setMailTo({ name: profile.name, email: profile.email })}>Inform via Mail</button>
+                <button className="secondary smallbtn" onClick={() => setProfile(null)}>Close</button>
+              </div>
+            </div>
+            <Employee360 userId={profile.id} me={me} people={people} />
+          </section>
+        </div>
+      )}
+      {mailTo && <InformMailModal name={mailTo.name} email={mailTo.email} onClose={() => setMailTo(null)} />}
     </>
   );
 }

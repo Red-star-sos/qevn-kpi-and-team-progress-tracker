@@ -62,7 +62,8 @@ async def me(
                            u.github_username, u.github_avatar_url, u.github_profile_url, u.github_connected_at,
                            u.onboarding_completed, u.bio, u.skills,
                            coalesce(array_agg(DISTINCT r.name) FILTER (WHERE r.id IS NOT NULL), '{}') AS role_names,
-                           coalesce(array_agg(DISTINCT r.key) FILTER (WHERE r.id IS NOT NULL), '{}') AS role_keys
+                           coalesce(array_agg(DISTINCT r.key) FILTER (WHERE r.id IS NOT NULL), '{}') AS role_keys,
+                           coalesce(bool_or(r.is_super_admin), false) AS is_super_admin
                     FROM users u
                     JOIN organizations o ON o.id = u.org_id
                     LEFT JOIN departments d ON d.id = u.department_id
@@ -129,6 +130,10 @@ async def me(
         "roles": list(prof.get("role_names") or []),
         "role_keys": list(prof.get("role_keys") or []),
     }
+    from app.services.passcodes import DASHBOARD_ROUTES, primary_role_from
+    primary_role = primary_role_from(bool(prof.get("is_super_admin")), list(prof.get("role_keys") or []))
+    user_payload["primary_role"] = primary_role
+    user_payload["dashboard_route"] = DASHBOARD_ROUTES[primary_role]
     return {
         "user": user_payload,
         "permissions": [{"module": m, "action": a, "scopes": list(sc)} for (m, a), sc in p.grants.items()],
@@ -241,6 +246,8 @@ async def update_my_profile(b: ProfilePatchBody, p=Depends(get_principal), s: As
         if b.timezone:
             set_clauses += ", timezone=:tz"
             params["tz"] = b.timezone
+        if (b.department_id or b.team_id) and "org_wide" not in p.grants.get(("org", "edit"), frozenset()):
+            raise HTTPException(403, "Department and team can only be changed by an administrator.")
         if b.department_id:
             set_clauses += ", department_id=:dept"
             params["dept"] = b.department_id
@@ -831,7 +838,7 @@ async def export_report(
         ids = [str(x["id"]) for x in permitted]
         if not ids:
             raise HTTPException(404, "no records in permitted export scope")
-        job = (await s.execute(text("INSERT INTO export_jobs(requested_by,report_type,format,scope) VALUES (:u,:rt,:f,CAST(:s AS jsonb)) RETURNING id"), {"u": p.user.user_id, "rt": r_type, "f": fmt, "s": json.dumps({"cycle_id": c_id, "user_ids": ids, "scope": scp})})).scalar_one()
+        job = (await s.execute(text("INSERT INTO export_jobs(requested_by,org_id,report_type,format,scope) VALUES (:u,:org,:rt,:f,CAST(:s AS jsonb)) RETURNING id"), {"u": p.user.user_id, "org": p.user.org_id, "rt": r_type, "f": fmt, "s": json.dumps({"cycle_id": c_id, "user_ids": ids, "scope": scp})})).scalar_one()
         await s.execute(text("INSERT INTO audit_logs(org_id,actor_id,action,entity_type,entity_id,after) VALUES (:o,:u,'report.export_requested','export_job',:j,CAST(:s AS jsonb))"), {"o": p.user.org_id, "u": p.user.user_id, "j": str(job), "s": json.dumps({"format": fmt, "cycle_id": c_id, "scope": scp, "report_type": r_type, "user_count": len(ids)})})
         await s.execute(text("INSERT INTO notifications(recipient_id,event,dedupe_key,payload) VALUES (:u,'export.queued',:k,CAST(:p AS jsonb)) ON CONFLICT DO NOTHING"), {"u": p.user.user_id, "k": f"export:{job}:queued", "p": json.dumps({"job_id": str(job), "format": fmt, "report_type": r_type})})
     try:
@@ -854,12 +861,19 @@ async def export_status(job_id: str, p=Depends(require_perm("reports", "view")),
     return dict(j)
 
 
+def _s3_configured() -> bool:
+    return bool(os.getenv("S3_ENDPOINT_URL"))
+
+
 @router.get("/reports/exports/{job_id}/download-link")
 async def export_download_link(job_id: str, p=Depends(require_perm("reports", "view")), s: AsyncSession = Depends(get_session)):
     async with s.begin():
         j = (await s.execute(text("SELECT storage_key,format FROM export_jobs WHERE id=:j AND requested_by=:u AND status='completed'"), {"j": job_id, "u": p.user.user_id})).mappings().first()
     if not j:
         raise HTTPException(404)
+    if not _s3_configured():
+        # Local STORAGE_DIR fallback: stream through the API instead of failing with 503.
+        return {"download_url": f"/api/backend/reports/exports/{job_id}/download", "expires_in": 300, "format": j["format"], "via": "api"}
     try:
         url = s3_presign_client().generate_presigned_url(
             "get_object",
@@ -869,6 +883,27 @@ async def export_download_link(job_id: str, p=Depends(require_perm("reports", "v
     except Exception as e:
         raise HTTPException(503, "report storage is unavailable") from e
     return {"download_url": url, "expires_in": 300, "format": j["format"]}
+
+
+@router.get("/reports/exports/{job_id}/download")
+async def export_download(job_id: str, p=Depends(require_perm("reports", "view")), s: AsyncSession = Depends(get_session)):
+    """Authenticated download that streams from S3 or the STORAGE_DIR fallback (requester only)."""
+    from fastapi.responses import Response
+
+    from app.storage import get_bytes
+
+    async with s.begin():
+        j = (await s.execute(text("SELECT storage_key,format,report_type FROM export_jobs WHERE id=:j AND requested_by=:u AND status='completed'"), {"j": job_id, "u": p.user.user_id})).mappings().first()
+        if not j or not j["storage_key"]:
+            raise HTTPException(404)
+        await s.execute(text("INSERT INTO audit_logs(org_id,actor_id,action,entity_type,entity_id,after) VALUES (:o,:u,'report.export_downloaded','export_job',:j,CAST(:a AS jsonb))"),
+                        {"o": p.user.org_id, "u": p.user.user_id, "j": job_id, "a": json.dumps({"format": j["format"], "report_type": j["report_type"]})})
+    try:
+        data = get_bytes(j["storage_key"])
+    except Exception as e:
+        raise HTTPException(404, "export file is no longer available") from e
+    mt = "text/csv" if j["format"] == "csv" else "application/pdf"
+    return Response(data, media_type=mt, headers={"Content-Disposition": f'attachment; filename="qevn-{j["report_type"]}-{job_id[:8]}.{j["format"]}"', "X-Content-Type-Options": "nosniff"})
 
 
 @router.get("/notifications")
@@ -946,6 +981,63 @@ async def audit_logs(
             )
         ).mappings().all()
     return {"items": [dict(r) for r in rows], "total": total}
+
+
+@router.get("/audit/export")
+async def audit_export(
+    format: str = Query("csv", pattern="^(csv|pdf)$"),
+    action: str | None = None,
+    entity_type: str | None = None,
+    actor_id: str | None = None,
+    from_date: date | None = None,
+    to_date: date | None = None,
+    q: str | None = None,
+    p=Depends(require_perm("audit", "export")),
+    s: AsyncSession = Depends(get_session),
+):
+    """Filtered audit log as sanitised CSV or PDF (max 5,000 most recent matching rows)."""
+    import csv
+    import io
+
+    from fastapi.responses import Response
+
+    from app.services.exports import _csv_safe
+
+    items: list[dict] = []
+    for page in range(10):
+        res = await audit_logs(limit=500, offset=page * 500, action=action, entity_type=entity_type, actor_id=actor_id, from_date=from_date, to_date=to_date, q=q, p=p, s=s)
+        items.extend(res["items"])
+        if len(res["items"]) < 500:
+            break
+    async with s.begin():
+        await s.execute(text("INSERT INTO audit_logs(org_id,actor_id,action,entity_type,entity_id,after) VALUES (:o,:u,'audit.exported','audit_log','export',CAST(:a AS jsonb))"),
+                        {"o": p.user.org_id, "u": p.user.user_id, "a": json.dumps({"format": format, "rows": len(items), "action": action, "entity_type": entity_type, "actor_id": actor_id,
+                                                                                      "from": str(from_date) if from_date else None, "to": str(to_date) if to_date else None})})
+    head = ["When (UTC)", "Actor", "Action", "Entity type", "Entity id", "Source", "Reason"]
+    def line(r: dict) -> list:
+        return [r["occurred_at"].isoformat() if r.get("occurred_at") else "", r.get("actor_name") or "system", r["action"], r["entity_type"], r["entity_id"], r.get("source") or "", r.get("reason") or ""]
+    if format == "csv":
+        out = io.StringIO()
+        w = csv.writer(out)
+        w.writerow(head)
+        for r in items:
+            w.writerow([_csv_safe(c) for c in line(r)])
+        return Response(out.getvalue().encode("utf-8"), media_type="text/csv", headers={"Content-Disposition": 'attachment; filename="qevn-audit-log.csv"'})
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import landscape, letter
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+    st = getSampleStyleSheet()
+    cell = st["BodyText"].clone("c", fontSize=7, leading=8.5)
+    hd = st["BodyText"].clone("h", fontSize=7.5, leading=9, textColor=colors.white)
+    esc = lambda v: str(v)[:140].replace("&", "&amp;").replace("<", "&lt;")
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=landscape(letter), leftMargin=28, rightMargin=28, topMargin=32, bottomMargin=32)
+    t = Table([[Paragraph(h, hd) for h in head]] + [[Paragraph(esc(c), cell) for c in line(r)] for r in items], repeatRows=1)
+    t.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1d5c3a")), ("GRID", (0, 0), (-1, -1), 0.25, colors.HexColor("#c9d4cd")), ("VALIGN", (0, 0), (-1, -1), "TOP")]))
+    doc.build([Paragraph("QEVN Audit Log", st["Title"]), Paragraph(f"{len(items)} row(s)", st["BodyText"]), Spacer(1, 8), t])
+    return Response(buf.getvalue(), media_type="application/pdf", headers={"Content-Disposition": 'attachment; filename="qevn-audit-log.pdf"'})
 
 
 @router.get("/reports/dashboard-summary")
@@ -1254,7 +1346,7 @@ async def live_pulse(p=Depends(get_principal), s: AsyncSession = Depends(get_ses
                       AND ur.effective_from <= now() AND (ur.effective_to IS NULL OR ur.effective_to > now())
                     LEFT JOIN roles r ON r.id = ur.role_id AND r.status = 'active'
                     LEFT JOIN attendance_segments osg ON osg.user_id = u.id AND osg.ended_at IS NULL
-                    LEFT JOIN attendance_days ad ON ad.user_id = u.id AND ad.workday = current_date
+                    LEFT JOIN attendance_days ad ON ad.user_id = u.id AND ad.workday = (now() AT TIME ZONE COALESCE((SELECT ap_.timezone FROM attendance_policies ap_ WHERE ap_.org_id = u.org_id AND ap_.group_key = 'default'), u.timezone, 'UTC'))::date
                     WHERE u.org_id = :o AND u.status = 'active'
                     GROUP BY u.id, tm.name, osg.kind, osg.break_type, osg.start_reason, osg.started_at, ad.status, ad.net_seconds, ad.break_seconds, ad.target_seconds
                     ORDER BY (osg.kind = 'work') DESC, (osg.kind = 'break') DESC, u.name ASC
@@ -1296,12 +1388,14 @@ async def live_pulse(p=Depends(get_principal), s: AsyncSession = Depends(get_ses
                       count(*) FILTER (WHERE due_at < clock_timestamp() AND status NOT IN ('accepted_completed','cancelled')) AS overdue_cnt
                     FROM tasks
                     WHERE org_id = :o AND archived_at IS NULL
+                      AND (:allorg OR primary_owner_id = :me OR created_by = :me)
                 """),
-                {"o": p.user.org_id},
+                {"o": p.user.org_id, "me": p.user.user_id,
+                 "allorg": "org_wide" in p.grants.get(("tasks", "view"), frozenset())},
             )
         ).mappings().one()
 
-        recent_events = (
+        recent_events = [] if not allows(p, "audit", "view") else (
             await s.execute(
                 text("""
                     SELECT a.id, a.action, a.entity_type, a.entity_id, a.reason, a.after, a.occurred_at,
@@ -1325,7 +1419,9 @@ async def live_pulse(p=Depends(get_principal), s: AsyncSession = Depends(get_ses
     for r in members:
         uid = str(r["id"])
         ctx = UserCtx(uid, p.user.org_id, str(r["department_id"]) if r["department_id"] else None, str(r["team_id"]) if r["team_id"] else None, str(r["manager_id"]) if r["manager_id"] else None)
-        can_see_detail = uid == p.user.user_id or can_view_all_att or allows(p, "attendance", "view", ctx)
+        if not (uid == p.user.user_id or allows(p, "attendance", "view", ctx) or allows(p, "org", "view", ctx)):
+            continue
+        can_see_detail = uid == p.user.user_id or allows(p, "attendance", "view", ctx)
         status = "working" if r["open_kind"] == "work" else ("on_break" if r["open_kind"] == "break" else (r["day_status"] or "not_started"))
         presence.append({
             "user_id": uid,
@@ -1397,8 +1493,8 @@ async def admin_team_tracker(
                            osg.started_at AS open_started_at,
                            ad.status AS today_status, coalesce(ad.net_seconds, 0) AS today_net_seconds,
                            coalesce(ad.break_seconds, 0) AS today_break_seconds, coalesce(ad.target_seconds, 21600) AS today_target_seconds,
-                           coalesce((SELECT sum(net_seconds) FROM attendance_days w WHERE w.user_id = u.id AND w.workday >= current_date - interval '6 days'), 0)::int AS week_net_seconds,
-                           coalesce((SELECT count(*) FROM attendance_days w WHERE w.user_id = u.id AND w.workday >= current_date - interval '6 days' AND w.net_seconds > 0), 0)::int AS week_days_worked,
+                           coalesce((SELECT sum(net_seconds) FROM attendance_days w WHERE w.user_id = u.id AND w.workday >= (now() AT TIME ZONE COALESCE((SELECT ap_.timezone FROM attendance_policies ap_ WHERE ap_.org_id = u.org_id AND ap_.group_key = 'default'), u.timezone, 'UTC'))::date - 6), 0)::int AS week_net_seconds,
+                           coalesce((SELECT count(*) FROM attendance_days w WHERE w.user_id = u.id AND w.workday >= (now() AT TIME ZONE COALESCE((SELECT ap_.timezone FROM attendance_policies ap_ WHERE ap_.org_id = u.org_id AND ap_.group_key = 'default'), u.timezone, 'UTC'))::date - 6 AND w.net_seconds > 0), 0)::int AS week_days_worked,
                            coalesce((SELECT count(*) FROM project_git_activities ga WHERE ga.user_id = u.id), 0)::int AS git_events_count
                     FROM users u
                     LEFT JOIN departments d ON d.id = u.department_id
@@ -1407,7 +1503,7 @@ async def admin_team_tracker(
                       AND ur.effective_from <= now() AND (ur.effective_to IS NULL OR ur.effective_to > now())
                     LEFT JOIN roles r ON r.id = ur.role_id AND r.status = 'active'
                     LEFT JOIN attendance_segments osg ON osg.user_id = u.id AND osg.ended_at IS NULL
-                    LEFT JOIN attendance_days ad ON ad.user_id = u.id AND ad.workday = current_date
+                    LEFT JOIN attendance_days ad ON ad.user_id = u.id AND ad.workday = (now() AT TIME ZONE COALESCE((SELECT ap_.timezone FROM attendance_policies ap_ WHERE ap_.org_id = u.org_id AND ap_.group_key = 'default'), u.timezone, 'UTC'))::date
                     WHERE u.org_id = :o AND u.status = 'active'
                       AND (CAST(:et AS text) IS NULL OR u.employment_type = CAST(:et AS text))
                     GROUP BY u.id, d.name, tm.name, osg.kind, osg.break_type, osg.start_reason, osg.started_at, ad.status, ad.net_seconds, ad.break_seconds, ad.target_seconds

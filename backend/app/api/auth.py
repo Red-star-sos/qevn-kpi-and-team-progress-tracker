@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import jwt
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -31,6 +31,7 @@ from app.domain.rbac import Principal
 from app.services import billing as billing_svc
 from app.services import mailer
 from app.services.attendance_service import ensure_login_auto_start
+from app.services import passcodes as pc
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -128,11 +129,10 @@ class SignupBody(BaseModel):
     name: str = Field(min_length=2, max_length=120)
     email: str = Field(min_length=5, max_length=200)
     password: str = Field(min_length=8, max_length=128)
-    role_title: str | None = Field(None, max_length=120)
+    confirm_password: str = Field(min_length=8, max_length=128)
+    passcode: str = Field(min_length=1, max_length=64)
     timezone: str = Field("Asia/Kolkata", max_length=80)
-    workspace_mode: str = Field("join", pattern="^(join|create)$")
     org_id: str | None = None
-    org_name: str | None = Field(None, max_length=140)
     device_id: str | None = None
     remember_me: bool = False
 
@@ -148,12 +148,14 @@ class PasswordLoginBody(BaseModel):
 class GoogleExchangeBody(BaseModel):
     code: str
     redirect_uri: str
+    passcode: str | None = Field(default=None, max_length=64)
     device_id: str | None = None
     remember_me: bool = False
 
 
 class GoogleAuthBody(BaseModel):
     credential: str | None = None
+    passcode: str | None = Field(default=None, max_length=64)
     dev_google: bool = False
     email: str | None = None
     name: str | None = None
@@ -182,9 +184,12 @@ async def _user_session_view(s: AsyncSession, user_id: str) -> dict[str, Any]:
                 {"u": user_id},
             )
         ).mappings().first()
+        primary_role = await pc.primary_role_for_user(s, user_id) if r else "developer"
     if not r:
         return {"id": str(user_id)}
     return {
+        "primary_role": primary_role,
+        "dashboard_route": pc.DASHBOARD_ROUTES[primary_role],
         "id": str(r["id"]),
         "name": r["name"],
         "email": r["email"],
@@ -234,6 +239,8 @@ async def _ensure_default_org_roles(s: AsyncSession, org_id: str, *, is_new_org:
                     {"r": adm_id, "m": mod, "a": act},
                 )
 
+    await pc.ensure_org_roles(s, org_id)
+    await pc.ensure_role_passcodes(s, org_id)
     if is_new_org:
         await s.execute(
             text("INSERT INTO attendance_policies(org_id, group_key, timezone, auto_start) VALUES (:o, 'default', 'Asia/Kolkata', true) ON CONFLICT DO NOTHING"),
@@ -386,100 +393,115 @@ async def local_login(b: LocalLoginBody, s: AsyncSession = Depends(get_session))
     return {"token": token, "expires_in": ttl, "user": await _user_session_view(s, str(u["id"]))}
 
 
+_SIGNUP_FAIL_LIMIT = 5
+_SIGNUP_FAIL_WINDOW = 15 * 60
+
+
+def _client_ip(request: Request) -> str:
+    fwd = request.headers.get("x-forwarded-for")
+    if fwd:
+        return fwd.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+async def _signup_failures(keys: list[str]) -> int:
+    """Highest recent failed-passcode count across keys. Fails open when Redis is unavailable."""
+    import time
+    from app.middleware import _redis_client
+    try:
+        r = await _redis_client()
+        now = time.time()
+        counts = []
+        for k in keys:
+            await r.zremrangebyscore(k, 0, now - _SIGNUP_FAIL_WINDOW)
+            counts.append(await r.zcard(k))
+        return max(counts or [0])
+    except Exception:
+        return 0
+
+
+async def _signup_record_failure(keys: list[str]) -> None:
+    import time
+    from app.middleware import _redis_client
+    try:
+        r = await _redis_client()
+        now = time.time()
+        for k in keys:
+            await r.zadd(k, {f"{now}:{uuid.uuid4().hex[:8]}": now})
+            await r.expire(k, _SIGNUP_FAIL_WINDOW + 1)
+    except Exception:
+        pass
+
+
 @router.post("/signup", status_code=201)
-async def signup(b: SignupBody, s: AsyncSession = Depends(get_session)):
-    """Create a real PostgreSQL user account (and optional workspace), hash password with scrypt, assign role, and issue RS256 session."""
+async def signup(b: SignupBody, request: Request, s: AsyncSession = Depends(get_session)):
+    """Passcode-based signup. The registration passcode — never the client — decides the role."""
     email_norm = b.email.strip().lower()
     if "@" not in email_norm or "." not in email_norm.split("@", 1)[-1]:
         raise HTTPException(422, "Please provide a valid work email address.")
+    if b.password != b.confirm_password:
+        raise HTTPException(422, "Passwords do not match.")
+    fail_keys = [f"rl:signup_fail:ip:{_client_ip(request)}", f"rl:signup_fail:email:{email_norm}"]
+    if await _signup_failures(fail_keys) >= _SIGNUP_FAIL_LIMIT:
+        raise HTTPException(429, "Too many invalid passcode attempts. Try again later.")
 
     pw_hash = hash_password(b.password)
     auth_sub = f"email:{uuid.uuid4()}"
+    entered = b.passcode.strip()
+    bad_passcode = False
 
     async with s.begin():
-        is_new_org = b.workspace_mode == "create"
-        invite = None
-        if not is_new_org and is_production():
-            if b.org_id:
-                raise HTTPException(403, "Joining an existing workspace requires an invitation. Ask a workspace admin to invite you, or create your own workspace.")
-            invite = (
-                await s.execute(
-                    text("SELECT * FROM org_invites WHERE lower(email)=:e AND status='pending' AND expires_at>now() ORDER BY created_at LIMIT 1"),
-                    {"e": email_norm},
-                )
-            ).mappings().first()
-            if not invite:
-                is_new_org = True
+        org_row = await _pick_default_org(s, b.org_id)
+        org_id = str(org_row["id"])
+        _emp_role_id, admin_role_id = await _ensure_default_org_roles(s, org_id)
+        role_ids = await pc.ensure_org_roles(s, org_id)
+        await pc.ensure_role_passcodes(s, org_id)
 
-        if is_new_org:
-            org_name = (b.org_name or f"{b.name.strip()}'s Workspace").strip()[:140]
-            if len(org_name) < 2:
-                raise HTTPException(422, "Workspace organization name must be at least 2 characters.")
-            org_row = (
+        existing = (await s.execute(text("SELECT id FROM users WHERE org_id=:o AND lower(email)=:e"), {"o": org_id, "e": email_norm})).scalar()
+        if existing:
+            raise HTTPException(409, "An account with this email already exists. Please sign in instead.")
+
+        rows = (
+            await s.execute(text("SELECT * FROM role_passcodes WHERE org_id=:o AND is_active=true FOR UPDATE"), {"o": org_id})
+        ).mappings().all()
+        matched = None
+        for row in rows:                       # verify every active row: no early exit
+            if verify_password(entered, row["passcode_hash"]) and matched is None:
+                matched = row
+        if matched is None:
+            bad_passcode = True
+        else:
+            await billing_svc.enforce_seats(s, org_id, 1)
+            role_key = matched["role_key"]
+            rbac_key, employment_type, role_title = pc.SIGNUP_MAPPING[role_key]
+            role_id = admin_role_id if role_key == "admin" else role_ids[role_key]
+            user_row = (
                 await s.execute(
-                    text("INSERT INTO organizations(name, timezone) VALUES (:n, :tz) RETURNING id, name"),
-                    {"n": org_name, "tz": b.timezone or "Asia/Kolkata"},
+                    text("""
+                        INSERT INTO users(org_id, auth_subject, email, name, employment_type, role_title,
+                                          timezone, status, password_hash, auth_provider, last_login_at, onboarding_completed)
+                        VALUES (:o, :sub, :em, :nm, :et, :rt, :tz, 'active', :ph, 'email', clock_timestamp(), true)
+                        RETURNING id, name, email
+                    """),
+                    {"o": org_id, "sub": auth_sub, "em": email_norm, "nm": b.name.strip(), "et": employment_type,
+                     "rt": role_title, "tz": b.timezone or "Asia/Kolkata", "ph": pw_hash},
                 )
             ).mappings().one()
-            org_id = str(org_row["id"])
-        elif invite:
-            org_id = str(invite["org_id"])
-            org_row = {"id": org_id, "name": (await s.execute(text("SELECT name FROM organizations WHERE id=:o"), {"o": org_id})).scalar() or "Workspace"}
-            await billing_svc.enforce_seats(s, org_id, 1)
-        else:
-            org_row = await _pick_default_org(s, b.org_id)
-            org_id = str(org_row["id"])
-            await billing_svc.enforce_seats(s, org_id, 1)
-
-        existing = (
+            await s.execute(text("INSERT INTO user_roles(user_id, role_id) VALUES (:u,:r) ON CONFLICT DO NOTHING"), {"u": user_row["id"], "r": role_id})
             await s.execute(
-                text("SELECT id FROM users WHERE org_id = :o AND lower(email) = :e"),
-                {"o": org_id, "e": email_norm},
+                text("""UPDATE role_passcodes SET uses_count = uses_count + 1, last_used_at = clock_timestamp(),
+                        is_active = CASE WHEN single_use THEN false ELSE is_active END WHERE id = :i"""),
+                {"i": matched["id"]},
             )
-        ).scalar()
-        if existing:
-            raise HTTPException(409, "An account with this email already exists in this workspace. Sign in instead.")
-
-        emp_role_id, admin_role_id = await _ensure_default_org_roles(s, org_id, is_new_org=is_new_org)
-        assigned_role_id = (str(invite["role_id"]) if invite and invite["role_id"] else None) or (admin_role_id if is_new_org else emp_role_id)
-        if is_new_org:
-            await billing_svc.ensure_subscription(s, org_id)
-
-        user_row = (
             await s.execute(
-                text("""
-                    INSERT INTO users(
-                        org_id, auth_subject, email, name, employment_type, role_title,
-                        timezone, status, password_hash, auth_provider, last_login_at
-                    )
-                    VALUES (:o, :sub, :em, :nm, 'employee', :rt, :tz, 'active', :ph, 'email', clock_timestamp())
-                    RETURNING id, name, email, role_title
-                """),
-                {
-                    "o": org_id,
-                    "sub": auth_sub,
-                    "em": email_norm,
-                    "nm": b.name.strip(),
-                    "rt": (b.role_title or ("Workspace Admin" if is_new_org else "Team Member")).strip(),
-                    "tz": b.timezone or "Asia/Kolkata",
-                    "ph": pw_hash,
-                },
+                text("INSERT INTO audit_logs(org_id, actor_id, action, entity_type, entity_id, after) VALUES (:o,:u,'auth.signup','user',:us,CAST(:a AS jsonb))"),
+                {"o": org_id, "u": user_row["id"], "us": str(user_row["id"]),
+                 "a": json.dumps({"email": email_norm, "role_key": role_key, "org_name": org_row["name"]})},
             )
-        ).mappings().one()
 
-        await s.execute(
-            text("INSERT INTO user_roles(user_id, role_id) VALUES (:u, :r) ON CONFLICT DO NOTHING"),
-            {"u": user_row["id"], "r": assigned_role_id},
-        )
-        await s.execute(
-            text("INSERT INTO audit_logs(org_id, actor_id, action, entity_type, entity_id, after) VALUES (:o, :u, 'auth.signup', 'user', :u_str, CAST(:a AS jsonb))"),
-            {
-                "o": org_id,
-                "u": user_row["id"],
-                "u_str": str(user_row["id"]),
-                "a": json.dumps({"email": email_norm, "workspace_mode": b.workspace_mode, "org_name": org_row["name"]}),
-            },
-        )
+    if bad_passcode:
+        await _signup_record_failure(fail_keys)
+        raise HTTPException(403, "Invalid or inactive registration passcode. Contact your workspace administrator.")
 
     await _send_verification(s, str(user_row["id"]), org_id, user_row["email"], user_row["name"])
     await _safe_login_auto_start(s, user_id=str(user_row["id"]), device_id=(b.device_id or "qevn-web"))
@@ -491,48 +513,32 @@ async def signup(b: SignupBody, s: AsyncSession = Depends(get_session)):
         "token": token,
         "expires_in": ttl,
         "user": view,
+        "detected_role": role_key,
+        "detected_role_label": pc.ROLE_LABELS[role_key],
+        "dashboard_route": pc.DASHBOARD_ROUTES[role_key],
     }
 
 
 @router.post("/login")
 async def password_login(b: PasswordLoginBody, s: AsyncSession = Depends(get_session)):
-    """Authenticate an active PostgreSQL user via email and scrypt-verified password.
-
-    In explicit local dev mode (`local_dev_auth_enabled()`), omitting `email` allows signing in with
-    a seeded test password (e.g. `001` for admin, `002` for intern/developer).
-    """
+    """Authenticate an active user via email + scrypt-verified password. No passcode, no password-only shortcut."""
     email_norm = (b.email or "").strip().lower()
-    if not email_norm and not local_dev_auth_enabled():
+    if not email_norm:
         raise HTTPException(422, "Enter your work email address.")
 
     async with s.begin():
-        if email_norm:
-            rows = (
-                await s.execute(
-                    text("""
-                        SELECT id, org_id, auth_subject, email, name, status, password_hash, auth_provider
-                        FROM users
-                        WHERE lower(email) = :e
-                          AND (CAST(:o AS uuid) IS NULL OR org_id = CAST(:o AS uuid))
-                        ORDER BY created_at ASC
-                    """),
-                    {"e": email_norm, "o": b.org_id},
-                )
-            ).mappings().all()
-        else:
-            rows = (
-                await s.execute(
-                    text("""
-                        SELECT id, org_id, auth_subject, email, name, status, password_hash, auth_provider
-                        FROM users
-                        WHERE status = 'active'
-                          AND password_hash IS NOT NULL
-                          AND (CAST(:o AS uuid) IS NULL OR org_id = CAST(:o AS uuid))
-                        ORDER BY (email = 'admin@qevn.local') DESC, (email = 'neha.intern@qevn.local') DESC, created_at ASC
-                    """),
-                    {"o": b.org_id},
-                )
-            ).mappings().all()
+        rows = (
+            await s.execute(
+                text("""
+                    SELECT id, org_id, auth_subject, email, name, status, password_hash, auth_provider
+                    FROM users
+                    WHERE lower(email) = :e
+                      AND (CAST(:o AS uuid) IS NULL OR org_id = CAST(:o AS uuid))
+                    ORDER BY created_at ASC
+                """),
+                {"e": email_norm, "o": b.org_id},
+            )
+        ).mappings().all()
 
         if not rows:
             raise HTTPException(401, "Invalid email or password.")
@@ -577,6 +583,40 @@ async def google_auth_config():
     }
 
 
+async def _claim_passcode(s: AsyncSession, org_id: str, entered: str | None, *, ip: str, email: str) -> dict[str, Any]:
+    """Role detection for NEW Google / GitHub / OTP accounts joining the shared workspace.
+
+    Same rules as POST /auth/signup: the registration passcode, never the client, decides the role; single-use
+    codes lock in the same transaction; failed attempts are rate-limited per IP and per email. Must be called
+    inside an open transaction (it locks the passcode rows)."""
+    entered = (entered or "").strip()
+    if not entered:
+        raise HTTPException(403, {"code": "PASSCODE_REQUIRED", "message": "Enter your workspace registration passcode to finish creating your account."})
+    fail_keys = [f"rl:signup_fail:ip:{ip}", f"rl:signup_fail:email:{email}"]
+    if await _signup_failures(fail_keys) >= _SIGNUP_FAIL_LIMIT:
+        raise HTTPException(429, "Too many invalid passcode attempts. Try again later.")
+    _emp_role_id, admin_role_id = await _ensure_default_org_roles(s, org_id)
+    role_ids = await pc.ensure_org_roles(s, org_id)
+    await pc.ensure_role_passcodes(s, org_id)
+    rows = (await s.execute(text("SELECT * FROM role_passcodes WHERE org_id=:o AND is_active=true FOR UPDATE"), {"o": org_id})).mappings().all()
+    matched = None
+    for row in rows:                           # verify every active row: no early exit
+        if verify_password(entered, row["passcode_hash"]) and matched is None:
+            matched = row
+    if matched is None:
+        await _signup_record_failure(fail_keys)
+        raise HTTPException(403, "Invalid or inactive registration passcode. Contact your workspace administrator.")
+    role_key = matched["role_key"]
+    _rbac_key, employment_type, role_title = pc.SIGNUP_MAPPING[role_key]
+    await s.execute(
+        text("""UPDATE role_passcodes SET uses_count = uses_count + 1, last_used_at = clock_timestamp(),
+                is_active = CASE WHEN single_use THEN false ELSE is_active END WHERE id = :i"""),
+        {"i": matched["id"]},
+    )
+    return {"role_key": role_key, "role_id": admin_role_id if role_key == "admin" else role_ids[role_key],
+            "employment_type": employment_type, "role_title": role_title}
+
+
 async def _upsert_google_user(
     s: AsyncSession,
     *,
@@ -585,6 +625,8 @@ async def _upsert_google_user(
     name: str,
     avatar_url: str | None,
     provider: str = "google",
+    passcode: str | None = None,
+    ip: str = "unknown",
 ) -> dict[str, Any]:
     email_norm = email.strip().lower()
     async with s.begin():
@@ -625,6 +667,7 @@ async def _upsert_google_user(
             return dict(updated)
 
         invite = None
+        claimed = None
         if is_production():
             invite = (await s.execute(text("SELECT * FROM org_invites WHERE lower(email)=:e AND status='pending' AND expires_at>now() ORDER BY created_at LIMIT 1"), {"e": email_norm})).mappings().first()
         if is_production() and not invite:
@@ -639,7 +682,8 @@ async def _upsert_google_user(
         else:
             org_row = await _pick_default_org(s)
             org_id = str(org_row["id"])
-            emp_role_id, _ = await _ensure_default_org_roles(s, org_id, is_new_org=False)
+            claimed = await _claim_passcode(s, org_id, passcode, ip=ip, email=email_norm)   # no passcode, no account
+            emp_role_id = claimed["role_id"]
         auth_sub = f"{provider}:{google_sub}"
         created = (
             await s.execute(
@@ -648,10 +692,11 @@ async def _upsert_google_user(
                         org_id, auth_subject, email, name, employment_type, role_title,
                         timezone, status, auth_provider, google_sub, avatar_url, last_login_at
                     )
-                    VALUES (:o, :sub, :em, :nm, 'employee', 'Team Member', 'Asia/Kolkata', 'active', :prov, :gs, :av, clock_timestamp())
+                    VALUES (:o, :sub, :em, :nm, :et, :rt, 'Asia/Kolkata', 'active', :prov, :gs, :av, clock_timestamp())
                     RETURNING id, org_id, auth_subject, email, name, avatar_url
                 """),
-                {"o": org_id, "sub": auth_sub, "em": email_norm, "nm": name.strip() or email_norm.split("@")[0], "gs": google_sub, "av": avatar_url, "prov": provider},
+                {"o": org_id, "sub": auth_sub, "em": email_norm, "nm": name.strip() or email_norm.split("@")[0], "gs": google_sub, "av": avatar_url, "prov": provider,
+                 "et": claimed["employment_type"] if claimed else "employee", "rt": claimed["role_title"] if claimed else "Team Member"},
             )
         ).mappings().one()
         await s.execute(
@@ -662,13 +707,13 @@ async def _upsert_google_user(
             await s.execute(text("UPDATE org_invites SET status='accepted', accepted_at=now(), accepted_user_id=:u WHERE id=:i"), {"u": created["id"], "i": invite["id"]})
         await s.execute(
             text("INSERT INTO audit_logs(org_id, actor_id, action, entity_type, entity_id, after) VALUES (:o, :u, 'auth.google_signup', 'user', :us, CAST(:a AS jsonb))"),
-            {"o": org_id, "u": created["id"], "us": str(created["id"]), "a": json.dumps({"email": email_norm, "google_sub": google_sub})},
+            {"o": org_id, "u": created["id"], "us": str(created["id"]), "a": json.dumps({"email": email_norm, "google_sub": google_sub, **({"role_key": claimed["role_key"]} if claimed else {})})},
         )
         return dict(created)
 
 
 @router.post("/google/exchange")
-async def google_code_exchange(b: GoogleExchangeBody, s: AsyncSession = Depends(get_session)):
+async def google_code_exchange(b: GoogleExchangeBody, request: Request, s: AsyncSession = Depends(get_session)):
     """Exchange Google OAuth 2.0 authorization code for profile, persist in PostgreSQL, and mint RS256 token."""
     cid, csec = google_oauth_credentials()
     if not cid or not csec:
@@ -712,6 +757,7 @@ async def google_code_exchange(b: GoogleExchangeBody, s: AsyncSession = Depends(
         email=str(info["email"]),
         name=str(info.get("name") or info["email"]),
         avatar_url=info.get("picture"),
+        passcode=b.passcode, ip=_client_ip(request),
     )
     await _safe_login_auto_start(s, user_id=str(user["id"]), device_id=(b.device_id or "qevn-web"))
     ttl = _session_ttl(b.remember_me)
@@ -724,7 +770,7 @@ async def google_code_exchange(b: GoogleExchangeBody, s: AsyncSession = Depends(
 
 
 @router.post("/google")
-async def google_token_or_sandbox(b: GoogleAuthBody, s: AsyncSession = Depends(get_session)):
+async def google_token_or_sandbox(b: GoogleAuthBody, request: Request, s: AsyncSession = Depends(get_session)):
     """Verify Google ID token via Google tokeninfo, OR run explicit local-dev Google sandbox when unconfigured."""
     cid, csec = google_oauth_credentials()
     if b.credential:
@@ -744,6 +790,7 @@ async def google_token_or_sandbox(b: GoogleAuthBody, s: AsyncSession = Depends(g
             email=str(info["email"]),
             name=str(info.get("name") or info["email"]),
             avatar_url=info.get("picture"),
+            passcode=b.passcode, ip=_client_ip(request),
         )
     elif b.dev_google:
         if not local_dev_auth_enabled():
@@ -760,6 +807,7 @@ async def google_token_or_sandbox(b: GoogleAuthBody, s: AsyncSession = Depends(g
             email=email_norm,
             name=(b.name or email_norm.split("@")[0]).strip(),
             avatar_url=b.avatar_url,
+            passcode=b.passcode, ip=_client_ip(request),
         )
     else:
         raise HTTPException(422, "Provide Google credential or enable dev_google in local mode.")
@@ -779,6 +827,7 @@ async def google_token_or_sandbox(b: GoogleAuthBody, s: AsyncSession = Depends(g
 class GithubExchangeBody(BaseModel):
     code: str = Field(min_length=4, max_length=400)
     redirect_uri: str
+    passcode: str | None = Field(default=None, max_length=64)
     device_id: str | None = None
     remember_me: bool = False
 
@@ -794,7 +843,7 @@ def _http_json(url: str, *, data: bytes | None = None, headers: dict[str, str] |
 
 
 @router.post("/github/exchange")
-async def github_login_exchange(b: GithubExchangeBody, s: AsyncSession = Depends(get_session)):
+async def github_login_exchange(b: GithubExchangeBody, request: Request, s: AsyncSession = Depends(get_session)):
     """Sign in (or sign up) with GitHub. The authorization code is exchanged server-side; the token is discarded after the profile read."""
     cid, csec = _gh_login_credentials()
     if not cid or not csec:
@@ -817,7 +866,7 @@ async def github_login_exchange(b: GithubExchangeBody, s: AsyncSession = Depends
     primary = next((e for e in emails if e.get("primary") and e.get("verified")), None) if isinstance(emails, list) else None
     if not primary:
         raise HTTPException(401, "Your GitHub account needs a verified primary email address.")
-    user = await _upsert_google_user(s, google_sub=f"gh-{me['id']}", email=primary["email"], name=str(me.get("name") or me.get("login")), avatar_url=me.get("avatar_url"), provider="github")
+    user = await _upsert_google_user(s, google_sub=f"gh-{me['id']}", email=primary["email"], name=str(me.get("name") or me.get("login")), avatar_url=me.get("avatar_url"), provider="github", passcode=b.passcode, ip=_client_ip(request))
     async with s.begin():
         await s.execute(text("UPDATE users SET github_username=COALESCE(github_username,:g), github_profile_url=COALESCE(github_profile_url,:u), email_verified_at=COALESCE(email_verified_at, now()) WHERE id=:i"),
                         {"g": me.get("login"), "u": me.get("html_url"), "i": user["id"]})
@@ -847,6 +896,7 @@ class OtpVerifyBody(BaseModel):
     email: str = Field(min_length=5, max_length=200)
     purpose: str = Field("github_signup", pattern="^(github_signup|github_login|google_login|email_otp)$")
     code: str = Field(min_length=6, max_length=12)
+    passcode: str | None = Field(default=None, max_length=64)
     remember_me: bool = False
     device_id: str | None = None
 
@@ -1012,7 +1062,7 @@ async def request_auth_otp(b: OtpRequestBody, s: AsyncSession = Depends(get_sess
 
 
 @router.post("/otp/verify")
-async def verify_auth_otp(b: OtpVerifyBody, s: AsyncSession = Depends(get_session)):
+async def verify_auth_otp(b: OtpVerifyBody, request: Request, s: AsyncSession = Depends(get_session)):
     email_norm = b.email.strip().lower()
     code_clean = "".join(ch for ch in b.code if ch.isdigit())
     if len(code_clean) != 6:
@@ -1061,148 +1111,159 @@ async def verify_auth_otp(b: OtpVerifyBody, s: AsyncSession = Depends(get_sessio
     display_name = str(payload_meta.get("name") or gh_login or email_norm.split("@")[0]).strip()
     provider_name = "github" if b.purpose.startswith("github") else ("google" if b.purpose == "google_login" else "email")
 
-    async with s.begin():
-        if gh_login:
-            existing = (
-                await s.execute(
-                    text("""
-                        SELECT id, org_id, auth_subject, status
-                        FROM users
-                        WHERE lower(email) = :e
-                           OR (github_username IS NOT NULL AND lower(github_username) = lower(:gh))
-                        ORDER BY (lower(email) = :e) DESC, created_at ASC
-                        LIMIT 1
-                    """),
-                    {"e": email_norm, "gh": gh_login},
-                )
-            ).mappings().first()
-        else:
-            existing = (
-                await s.execute(
-                    text("""
-                        SELECT id, org_id, auth_subject, status
-                        FROM users
-                        WHERE lower(email) = :e
-                        ORDER BY created_at ASC
-                        LIMIT 1
-                    """),
-                    {"e": email_norm},
-                )
-            ).mappings().first()
-
-        if existing:
-            if existing["status"] in ("deactivated", "archived"):
-                raise HTTPException(403, f"Account is {existing['status']}. Contact an administrator.")
-            user_id = str(existing["id"])
-            org_id = str(existing["org_id"])
-            auth_sub = existing["auth_subject"]
-            await s.execute(
-                text("""
-                    UPDATE users
-                    SET status = 'active',
-                        email_verified_at = COALESCE(email_verified_at, clock_timestamp()),
-                        github_username = COALESCE(CAST(:gh AS text), github_username),
-                        github_avatar_url = COALESCE(CAST(:ga AS text), github_avatar_url),
-                        github_profile_url = COALESCE(CAST(:gu AS text), github_profile_url),
-                        github_connected_at = CASE WHEN CAST(:gh AS text) IS NOT NULL THEN COALESCE(github_connected_at, clock_timestamp()) ELSE github_connected_at END,
-                        avatar_url = COALESCE(avatar_url, CAST(:ga AS text)),
-                        last_login_at = clock_timestamp()
-                    WHERE id = :u
-                """),
-                {"gh": gh_login, "ga": gh_avatar, "gu": gh_url, "u": existing["id"]},
-            )
-            audit_action = f"auth.{b.purpose}_login"
-        else:
-            is_new_org = payload_meta.get("workspace_mode") == "create"
-            invite = None
-            if not is_new_org and is_production():
-                invite = (
+    try:
+        async with s.begin():
+            if gh_login:
+                existing = (
                     await s.execute(
-                        text("SELECT * FROM org_invites WHERE lower(email)=:e AND status='pending' AND expires_at>now() ORDER BY created_at LIMIT 1"),
+                        text("""
+                            SELECT id, org_id, auth_subject, status
+                            FROM users
+                            WHERE lower(email) = :e
+                               OR (github_username IS NOT NULL AND lower(github_username) = lower(:gh))
+                            ORDER BY (lower(email) = :e) DESC, created_at ASC
+                            LIMIT 1
+                        """),
+                        {"e": email_norm, "gh": gh_login},
+                    )
+                ).mappings().first()
+            else:
+                existing = (
+                    await s.execute(
+                        text("""
+                            SELECT id, org_id, auth_subject, status
+                            FROM users
+                            WHERE lower(email) = :e
+                            ORDER BY created_at ASC
+                            LIMIT 1
+                        """),
                         {"e": email_norm},
                     )
                 ).mappings().first()
 
-            if is_new_org:
-                org_name = str(payload_meta.get("org_name") or f"{display_name}'s Workspace").strip()[:140]
-                org_row = (
-                    await s.execute(
-                        text("INSERT INTO organizations(name, timezone) VALUES (:n, :tz) RETURNING id, name"),
-                        {"n": org_name, "tz": payload_meta.get("timezone") or "Asia/Kolkata"},
-                    )
-                ).mappings().one()
-                org_id = str(org_row["id"])
-                _, role_id = await _ensure_default_org_roles(s, org_id, is_new_org=True)
-                await billing_svc.ensure_subscription(s, org_id)
-            elif invite:
-                org_id = str(invite["org_id"])
-                role_id = str(invite["role_id"]) if invite["role_id"] else (await _ensure_default_org_roles(s, org_id))[0]
+            if existing:
+                if existing["status"] in ("deactivated", "archived"):
+                    raise HTTPException(403, f"Account is {existing['status']}. Contact an administrator.")
+                user_id = str(existing["id"])
+                org_id = str(existing["org_id"])
+                auth_sub = existing["auth_subject"]
+                await s.execute(
+                    text("""
+                        UPDATE users
+                        SET status = 'active',
+                            email_verified_at = COALESCE(email_verified_at, clock_timestamp()),
+                            github_username = COALESCE(CAST(:gh AS text), github_username),
+                            github_avatar_url = COALESCE(CAST(:ga AS text), github_avatar_url),
+                            github_profile_url = COALESCE(CAST(:gu AS text), github_profile_url),
+                            github_connected_at = CASE WHEN CAST(:gh AS text) IS NOT NULL THEN COALESCE(github_connected_at, clock_timestamp()) ELSE github_connected_at END,
+                            avatar_url = COALESCE(avatar_url, CAST(:ga AS text)),
+                            last_login_at = clock_timestamp()
+                        WHERE id = :u
+                    """),
+                    {"gh": gh_login, "ga": gh_avatar, "gu": gh_url, "u": existing["id"]},
+                )
+                audit_action = f"auth.{b.purpose}_login"
             else:
-                if is_production():
+                is_new_org = payload_meta.get("workspace_mode") == "create"
+                invite = None
+                claimed = None
+                if not is_new_org and is_production():
+                    invite = (
+                        await s.execute(
+                            text("SELECT * FROM org_invites WHERE lower(email)=:e AND status='pending' AND expires_at>now() ORDER BY created_at LIMIT 1"),
+                            {"e": email_norm},
+                        )
+                    ).mappings().first()
+
+                if is_new_org:
+                    org_name = str(payload_meta.get("org_name") or f"{display_name}'s Workspace").strip()[:140]
                     org_row = (
                         await s.execute(
                             text("INSERT INTO organizations(name, timezone) VALUES (:n, :tz) RETURNING id, name"),
-                            {"n": f"{display_name}'s Workspace"[:140], "tz": payload_meta.get("timezone") or "Asia/Kolkata"},
+                            {"n": org_name, "tz": payload_meta.get("timezone") or "Asia/Kolkata"},
                         )
                     ).mappings().one()
                     org_id = str(org_row["id"])
                     _, role_id = await _ensure_default_org_roles(s, org_id, is_new_org=True)
                     await billing_svc.ensure_subscription(s, org_id)
+                elif invite:
+                    org_id = str(invite["org_id"])
+                    role_id = str(invite["role_id"]) if invite["role_id"] else (await _ensure_default_org_roles(s, org_id))[0]
                 else:
-                    org_row = await _pick_default_org(s)
-                    org_id = str(org_row["id"])
-                    await billing_svc.enforce_seats(s, org_id, 1)
-                    role_id, _ = await _ensure_default_org_roles(s, org_id)
+                    if is_production():
+                        org_row = (
+                            await s.execute(
+                                text("INSERT INTO organizations(name, timezone) VALUES (:n, :tz) RETURNING id, name"),
+                                {"n": f"{display_name}'s Workspace"[:140], "tz": payload_meta.get("timezone") or "Asia/Kolkata"},
+                            )
+                        ).mappings().one()
+                        org_id = str(org_row["id"])
+                        _, role_id = await _ensure_default_org_roles(s, org_id, is_new_org=True)
+                        await billing_svc.ensure_subscription(s, org_id)
+                    else:
+                        org_row = await _pick_default_org(s)
+                        org_id = str(org_row["id"])
+                        await billing_svc.enforce_seats(s, org_id, 1)
+                        claimed = await _claim_passcode(s, org_id, b.passcode, ip=_client_ip(request), email=email_norm)   # no passcode, no account
+                        role_id = claimed["role_id"]
 
-            auth_sub = f"{provider_name}-otp:{uuid.uuid4()}"
-            created = (
-                await s.execute(
-                    text("""
-                        INSERT INTO users(
-                            org_id, auth_subject, email, name, employment_type, role_title,
-                            timezone, status, auth_provider, avatar_url,
-                            github_username, github_avatar_url, github_profile_url, github_connected_at,
-                            email_verified_at, last_login_at
-                        )
-                        VALUES (
-                            :o, :sub, :em, :nm, 'employee', :rt,
-                            :tz, 'active', :prov, CAST(:ga AS text),
-                            CAST(:gh AS text), CAST(:ga AS text), CAST(:gu AS text),
-                            CASE WHEN CAST(:gh AS text) IS NOT NULL THEN clock_timestamp() ELSE NULL END,
-                            clock_timestamp(), clock_timestamp()
-                        )
-                        RETURNING id
-                    """),
-                    {
-                        "o": org_id,
-                        "sub": auth_sub,
-                        "em": email_norm,
-                        "nm": display_name,
-                        "rt": payload_meta.get("role_title") or ("GitHub Contributor" if gh_login else "Team Member"),
-                        "tz": payload_meta.get("timezone") or "Asia/Kolkata",
-                        "prov": provider_name,
-                        "ga": gh_avatar,
-                        "gh": gh_login,
-                        "gu": gh_url,
-                    },
-                )
-            ).mappings().one()
-            user_id = str(created["id"])
-            await s.execute(text("INSERT INTO user_roles(user_id, role_id) VALUES (:u, :r) ON CONFLICT DO NOTHING"), {"u": created["id"], "r": role_id})
-            if invite:
-                await s.execute(text("UPDATE org_invites SET status='accepted', accepted_at=now(), accepted_user_id=:u WHERE id=:i"), {"u": created["id"], "i": invite["id"]})
-            audit_action = f"auth.{b.purpose}_signup"
+                auth_sub = f"{provider_name}-otp:{uuid.uuid4()}"
+                created = (
+                    await s.execute(
+                        text("""
+                            INSERT INTO users(
+                                org_id, auth_subject, email, name, employment_type, role_title,
+                                timezone, status, auth_provider, avatar_url,
+                                github_username, github_avatar_url, github_profile_url, github_connected_at,
+                                email_verified_at, last_login_at, onboarding_completed
+                            )
+                            VALUES (
+                                :o, :sub, :em, :nm, :et, :rt,
+                                :tz, 'active', :prov, CAST(:ga AS text),
+                                CAST(:gh AS text), CAST(:ga AS text), CAST(:gu AS text),
+                                CASE WHEN CAST(:gh AS text) IS NOT NULL THEN clock_timestamp() ELSE NULL END,
+                                clock_timestamp(), clock_timestamp(), :oc
+                            )
+                            RETURNING id
+                        """),
+                        {
+                            "o": org_id,
+                            "sub": auth_sub,
+                            "em": email_norm,
+                            "nm": display_name,
+                            "et": claimed["employment_type"] if claimed else "employee",
+                            "oc": bool(claimed),
+                            "rt": claimed["role_title"] if claimed else (payload_meta.get("role_title") or ("GitHub Contributor" if gh_login else "Team Member")),
+                            "tz": payload_meta.get("timezone") or "Asia/Kolkata",
+                            "prov": provider_name,
+                            "ga": gh_avatar,
+                            "gh": gh_login,
+                            "gu": gh_url,
+                        },
+                    )
+                ).mappings().one()
+                user_id = str(created["id"])
+                await s.execute(text("INSERT INTO user_roles(user_id, role_id) VALUES (:u, :r) ON CONFLICT DO NOTHING"), {"u": created["id"], "r": role_id})
+                if invite:
+                    await s.execute(text("UPDATE org_invites SET status='accepted', accepted_at=now(), accepted_user_id=:u WHERE id=:i"), {"u": created["id"], "i": invite["id"]})
+                audit_action = f"auth.{b.purpose}_signup"
 
-        await s.execute(
-            text("INSERT INTO audit_logs(org_id, actor_id, action, entity_type, entity_id, after) VALUES (:o, :u, :act, 'user', :us, CAST(:a AS jsonb))"),
-            {
-                "o": org_id,
-                "u": user_id,
-                "act": audit_action,
-                "us": user_id,
-                "a": json.dumps({"email": email_norm, "github_username": gh_login, "purpose": b.purpose}),
-            },
-        )
+            await s.execute(
+                text("INSERT INTO audit_logs(org_id, actor_id, action, entity_type, entity_id, after) VALUES (:o, :u, :act, 'user', :us, CAST(:a AS jsonb))"),
+                {
+                    "o": org_id,
+                    "u": user_id,
+                    "act": audit_action,
+                    "us": user_id,
+                    "a": json.dumps({"email": email_norm, "github_username": gh_login, "purpose": b.purpose, **({"role_key": claimed["role_key"]} if not existing and claimed else {})}),
+                },
+            )
+    except HTTPException as exc:
+        # A missing / wrong passcode must not burn the one-time code the user just typed correctly.
+        if exc.status_code in (403, 429):
+            async with s.begin():
+                await s.execute(text("UPDATE auth_otp_codes SET consumed_at = NULL WHERE id = :id"), {"id": otp_row["id"]})
+        raise
 
     await _safe_login_auto_start(s, user_id=user_id, device_id=(b.device_id or "qevn-web"))
     ttl = _session_ttl(b.remember_me)
@@ -1450,7 +1511,7 @@ async def accept_invite(b: AcceptInviteBody, s: AsyncSession = Depends(get_sessi
 
 
 # ═════════════════════════ Better Auth JWKS Identity Bridge & Session Sync ═════════════════════════
-async def provision_better_auth_user(s: AsyncSession, claims: dict[str, Any]) -> dict[str, Any] | None:
+async def provision_better_auth_user(s: AsyncSession, claims: dict[str, Any], *, passcode: str | None = None, ip: str = "unknown") -> dict[str, Any] | None:
     """Provision or safely link a QEVN PostgreSQL user from a verified Better Auth RS256 JWT.
 
     Only links an existing QEVN account when `email_verified` is strictly True to prevent account takeover.
@@ -1541,6 +1602,7 @@ async def provision_better_auth_user(s: AsyncSession, claims: dict[str, Any]) ->
             user_row = dict(updated)
         else:
             invite = None
+            claimed = None
             if is_production():
                 invite = (
                     await s.execute(
@@ -1565,7 +1627,8 @@ async def provision_better_auth_user(s: AsyncSession, claims: dict[str, Any]) ->
                 org_row = await _pick_default_org(s)
                 org_id = str(org_row["id"])
                 await billing_svc.enforce_seats(s, org_id, 1)
-                role_id, _ = await _ensure_default_org_roles(s, org_id)
+                claimed = await _claim_passcode(s, org_id, passcode, ip=ip, email=email_norm)   # no passcode, no account
+                role_id = claimed["role_id"]
 
             created = (
                 await s.execute(
@@ -1574,14 +1637,14 @@ async def provision_better_auth_user(s: AsyncSession, claims: dict[str, Any]) ->
                             org_id, auth_subject, email, name, employment_type, role_title,
                             timezone, status, auth_provider, avatar_url,
                             github_username, github_avatar_url, github_profile_url, github_connected_at,
-                            email_verified_at, last_login_at
+                            email_verified_at, last_login_at, onboarding_completed
                         )
                         VALUES (
-                            :o, :sub, :em, :nm, 'employee', :rt,
+                            :o, :sub, :em, :nm, :et, :rt,
                             'Asia/Kolkata', 'active', :prov, CAST(:av AS text),
                             CAST(:gh AS text), CAST(:ga AS text), CAST(:gu AS text),
                             CASE WHEN CAST(:gh AS text) IS NOT NULL THEN clock_timestamp() ELSE NULL END,
-                            clock_timestamp(), clock_timestamp()
+                            clock_timestamp(), clock_timestamp(), :oc
                         )
                         RETURNING id, org_id, department_id, team_id, manager_id, status
                     """),
@@ -1590,7 +1653,9 @@ async def provision_better_auth_user(s: AsyncSession, claims: dict[str, Any]) ->
                         "sub": sub,
                         "em": email_norm,
                         "nm": display_name,
-                        "rt": "GitHub Contributor" if gh_login else "Team Member",
+                        "et": claimed["employment_type"] if claimed else "employee",
+                        "oc": bool(claimed),
+                        "rt": claimed["role_title"] if claimed else ("GitHub Contributor" if gh_login else "Team Member"),
                         "prov": provider_name,
                         "av": avatar_url or gh_avatar,
                         "gh": gh_login,
@@ -1604,12 +1669,39 @@ async def provision_better_auth_user(s: AsyncSession, claims: dict[str, Any]) ->
                 await s.execute(text("UPDATE org_invites SET status='accepted', accepted_at=now(), accepted_user_id=:u WHERE id=:i"), {"u": created["id"], "i": invite["id"]})
             await s.execute(
                 text("INSERT INTO audit_logs(org_id, actor_id, action, entity_type, entity_id, after) VALUES (:o, :u, 'auth.better_auth_signup', 'user', :us, CAST(:a AS jsonb))"),
-                {"o": org_id, "u": created["id"], "us": str(created["id"]), "a": json.dumps({"email": email_norm, "provider": provider_name, "github_username": gh_login})},
+                {"o": org_id, "u": created["id"], "us": str(created["id"]), "a": json.dumps({"email": email_norm, "provider": provider_name, "github_username": gh_login, **({"role_key": claimed["role_key"]} if claimed else {})})},
             )
             user_row = dict(created)
 
     await _safe_login_auto_start(s, user_id=str(user_row["id"]), device_id="qevn-web")
     return user_row
+
+
+class CompleteSignupBody(BaseModel):
+    passcode: str = Field(min_length=1, max_length=64)
+
+
+@router.post("/complete-signup")
+async def complete_signup(b: CompleteSignupBody, request: Request, s: AsyncSession = Depends(get_session)):
+    """Finish creating an account for an identity that signed in with Google / GitHub / email OTP (Better Auth).
+
+    Those identities have no QEVN user until they present a registration passcode, which decides their role
+    exactly as it does on the email signup form. Existing users just get their routing info back."""
+    from app.api.deps import decode_bearer_claims
+    claims = decode_bearer_claims(request)
+    sub = str(claims.get("sub") or "")
+    async with s.begin():
+        u = (await s.execute(text("SELECT id FROM users WHERE auth_subject=:s"), {"s": sub})).mappings().first()
+    if not u:
+        if claims.get("email_verified") is not True or not claims.get("email"):
+            raise HTTPException(401, "Verify your email address before accessing QEVN.")
+        u = await provision_better_auth_user(s, claims, passcode=b.passcode, ip=_client_ip(request))
+        if not u:
+            raise HTTPException(401, "No QEVN account matches this identity.")
+    view = await _user_session_view(s, str(u["id"]))
+    role_key = view.get("primary_role") or "developer"
+    return {"user": view, "detected_role": role_key, "detected_role_label": pc.ROLE_LABELS.get(role_key, role_key),
+            "dashboard_route": view.get("dashboard_route") or pc.DASHBOARD_ROUTES.get(role_key, "/developer-dashboard")}
 
 
 @router.post("/sync-login")

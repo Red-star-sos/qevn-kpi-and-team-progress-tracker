@@ -26,6 +26,14 @@ const nextConfig: NextConfig = {
         source: '/(.*)',
         headers: securityHeaders,
       },
+      // Same-origin only: lets the in-app PDF preview iframe render shared files. Every other route keeps DENY / frame-ancestors 'none'.
+      {
+        source: '/api/backend/collab/files/:id/download',
+        headers: [
+          { key: 'X-Frame-Options', value: 'SAMEORIGIN' },
+          { key: 'Content-Security-Policy', value: CSP.replace("frame-ancestors 'none'", "frame-ancestors 'self'") },
+        ],
+      },
     ];
   },
 };

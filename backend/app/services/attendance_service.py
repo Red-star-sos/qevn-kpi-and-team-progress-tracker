@@ -115,6 +115,9 @@ async def _recompute(s, user, pol, workday, now, *, scheduled: bool = True, day_
                     overnight_enabled=bool(pol.get("overnight_enabled", False)),
                     stale_after_seconds=int(pol.get("stale_after_seconds", 300)),
                     break_types=list(pol.get("break_types") or ["meal", "personal", "short", "other"]),
+                    work_start_time=(pol.get("work_start_time") or time(10, 0)).strftime("%H:%M"),
+                    work_end_time=(pol.get("work_end_time") or time(18, 0)).strftime("%H:%M"),
+                    long_break_seconds=pol.get("long_break_seconds"),
                 ),
                 server_time=now.isoformat())
 
@@ -129,7 +132,7 @@ async def _settle(s, user, pol, now) -> Optional[dict]:
     hbrow = await _one(s, "SELECT last_heartbeat_at FROM user_active_device WHERE user_id=:u", u=user["id"])
     hb = max(hbrow["last_heartbeat_at"], seg["started_at"]) if hbrow else seg["started_at"]
     if now >= boundary and not pol["overnight_enabled"]:
-        await _close(s, seg, boundary, "workday_boundary"); await _flag(s, user["id"], seg["workday"], "crossed_midnight_boundary"); return None
+        await _close(s, seg, max(boundary, seg["started_at"]), "workday_boundary"); await _flag(s, user["id"], seg["workday"], "crossed_midnight_boundary"); return None
     if seg["kind"] == "work" and (now - hb).total_seconds() > pol["stale_after_seconds"]:
         await _close(s, seg, hb, "stale_heartbeat"); await _flag(s, user["id"], seg["workday"], "stale_session"); return None
     if seg["kind"] == "work" and not pol["overtime_enabled"]:
@@ -141,13 +144,37 @@ async def _settle(s, user, pol, now) -> Optional[dict]:
     return seg
 
 
+async def _break_recipients(session, user, user_id) -> set[str]:
+    """Workspace admins (super-admin or org-wide attendance approvers) plus the user's manager."""
+    rows = await _all(
+        session,
+        """SELECT DISTINCT u.id FROM users u
+           JOIN user_roles ur ON ur.user_id = u.id AND ur.revoked_at IS NULL
+             AND ur.effective_from <= now() AND (ur.effective_to IS NULL OR ur.effective_to > now())
+           JOIN roles r ON r.id = ur.role_id AND r.status = 'active' AND r.org_id = u.org_id
+           LEFT JOIN role_permissions rp ON rp.role_id = r.id
+           WHERE u.org_id = :o AND u.status = 'active' AND u.id <> :u
+             AND (r.is_super_admin = true OR (rp.module = 'attendance' AND rp.action = 'approve' AND rp.scope = 'org_wide'))""",
+        o=user["org_id"], u=user_id,
+    )
+    out = {str(r["id"]) for r in rows}
+    if user.get("manager_id") and str(user["manager_id"]) != str(user_id):
+        out.add(str(user["manager_id"]))
+    return out
+
+
 async def perform(session: AsyncSession, *, user_id: str, action: str, device_id: str, idem_key: str,
-                  break_type: Optional[str] = None, break_reason: Optional[str] = None, transfer: bool = False) -> dict[str, Any]:
-    """action ∈ start | break_start | break_end | end | heartbeat | today"""
+                  break_type: Optional[str] = None, break_reason: Optional[str] = None, transfer: bool = False,
+                  acting_admin_id: Optional[str] = None) -> dict[str, Any]:
+    """action ∈ start | break_start | break_end | end | heartbeat | today.
+    `acting_admin_id` marks an admin-console override: device checks are bypassed for the target's open segment and the audit actor is the admin."""
     clean_reason = break_reason.strip() if break_reason and break_reason.strip() else None
     h = hashlib.sha256(json.dumps([action, device_id, break_type, clean_reason, transfer]).encode()).hexdigest()
     org_id_broadcast: str | None = None
     break_notified = False
+    resume_notified = False
+    break_duration = 0
+    long_break = False
     break_chat_project_id: str | None = None
     actor_name = ""
     actor_emp_type = "employee"
@@ -168,6 +195,11 @@ async def perform(session: AsyncSession, *, user_id: str, action: str, device_id
         pol = await _one(session, """SELECT * FROM attendance_policies WHERE org_id=:o AND group_key=:g""", o=user["org_id"], g=user['attendance_group_key']) or await _one(session, """SELECT * FROM attendance_policies WHERE org_id=:o AND group_key='default'""", o=user["org_id"]) \
             or dict(target_seconds=A.DEFAULT_TARGET_SECONDS, workdays=[1, 2, 3, 4, 5], timezone=None, workday_cutoff=time(0, 0), auto_start=True,
                     overtime_enabled=False, overnight_enabled=False, stale_after_seconds=300, break_types=["meal", "personal", "short", "other"])
+        sched = await _one(session, "SELECT work_start_time, work_end_time, target_seconds, workdays FROM user_attendance_schedules WHERE user_id=:u", u=user_id)
+        if sched:
+            pol = dict(pol)
+            pol.update(target_seconds=int(sched["target_seconds"]), workdays=list(sched["workdays"]),
+                       work_start_time=sched["work_start_time"], work_end_time=sched["work_end_time"])
         tz = pol["timezone"] or user["timezone"]
         workday = A.workday_for(now, tz, pol["workday_cutoff"])
         cal = await _one(session, "SELECT kind,expected_fraction FROM calendar_days WHERE org_id=:o AND day=:d", o=user["org_id"], d=workday)
@@ -202,30 +234,19 @@ async def perform(session: AsyncSession, *, user_id: str, action: str, device_id
                     pass
                 else:
                     raise AttendanceError("NO_ACTIVE_SEGMENT", 409)
+            elif acting_admin_id and action != "heartbeat":
+                device_id = open_seg["device_id"]
             elif open_seg["device_id"] != device_id:
                 raise AttendanceError("ACTIVE_ON_OTHER_DEVICE", 409)
             if action == "break_start":
+                if not clean_reason or len(clean_reason) < 2:
+                    raise AttendanceError("REASON_REQUIRED", 422, "A break reason is required.")
                 if open_seg["kind"] != "work": raise AttendanceError("NOT_WORKING", 409)
                 if break_type and break_type not in pol["break_types"]: raise AttendanceError("INVALID_BREAK_TYPE", 422)
                 bt = break_type or "other"
                 await _close(session, open_seg, now, "break")
                 await _open(session, user_id, workday, "break", now, device_id, bt, clean_reason)
-                # Notify manager & workspace admins so break status + reason are immediately visible
-                admin_rows = await _all(
-                    session,
-                    """SELECT DISTINCT u.id FROM users u
-                       JOIN user_roles ur ON ur.user_id = u.id AND ur.revoked_at IS NULL
-                         AND ur.effective_from <= now() AND (ur.effective_to IS NULL OR ur.effective_to > now())
-                       JOIN roles r ON r.id = ur.role_id AND r.status = 'active' AND r.org_id = u.org_id
-                       LEFT JOIN role_permissions rp ON rp.role_id = r.id
-                       WHERE u.org_id = :o AND u.status = 'active' AND u.id <> :u
-                         AND (r.is_super_admin = true OR (rp.module = 'attendance' AND rp.action = 'approve' AND rp.scope = 'org_wide'))""",
-                    o=user["org_id"],
-                    u=user_id,
-                )
-                recipients = {str(r["id"]) for r in admin_rows}
-                if user.get("manager_id") and str(user["manager_id"]) != str(user_id):
-                    recipients.add(str(user["manager_id"]))
+                recipients = await _break_recipients(session, user, user_id) if pol.get('notify_admin_on_break', True) else set()
                 if recipients:
                     msg_txt = f"{actor_name} ({actor_emp_type}) started a {bt} break" + (f": {clean_reason}" if clean_reason else ".")
                     notif_payload = json.dumps({
@@ -268,7 +289,32 @@ async def perform(session: AsyncSession, *, user_id: str, action: str, device_id
                 break_chat_project_id = str(proj_id)
             elif action == "break_end":
                 if open_seg["kind"] != "break": raise AttendanceError("NOT_ON_BREAK", 409)
+                break_duration = max(0, int((now - open_seg["started_at"]).total_seconds()))
                 await _close(session, open_seg, now, "resume"); await _open(session, user_id, workday, "work", now, device_id)
+                lb = pol.get("long_break_seconds")
+                long_break = bool(lb and break_duration > int(lb))
+                if long_break:
+                    await _flag(session, user_id, workday, "long_break")
+                recipients = await _break_recipients(session, user, user_id) if pol.get("notify_admin_on_break", True) else set()
+                if recipients:
+                    ev = "attendance.long_break" if long_break else "attendance.break_ended"
+                    mins = break_duration // 60
+                    txt = f"{actor_name} resumed work after a {mins} min break" + (" — longer than the allowed break." if long_break else ".")
+                    pl = json.dumps({"user_id": str(user_id), "user_name": actor_name, "employment_type": actor_emp_type, "workday": str(workday),
+                                     "break_duration_seconds": break_duration, "break_ended_at": now.isoformat(), "status": "working",
+                                     "long_break": long_break, "title": f"{actor_name} resumed work", "message": txt})
+                    for rec_id in recipients:
+                        await session.execute(text("INSERT INTO notifications(recipient_id,event,dedupe_key,payload) VALUES (:r,:e,:k,CAST(:p AS jsonb)) ON CONFLICT DO NOTHING"),
+                                              dict(r=rec_id, e="attendance.break_ended", k=f"att:break_end:{user_id}:{now.isoformat()}", p=pl))
+                        if long_break:
+                            await session.execute(text("INSERT INTO notifications(recipient_id,event,dedupe_key,payload) VALUES (:r,:e,:k,CAST(:p AS jsonb)) ON CONFLICT DO NOTHING"),
+                                                  dict(r=rec_id, e="attendance.long_break", k=f"att:long_break:{user_id}:{now.isoformat()}", p=pl))
+                    resume_notified = True
+                    proj = (await session.execute(text("SELECT id FROM collab_projects WHERE org_id=:o AND status <> 'archived' ORDER BY updated_at DESC LIMIT 1"), {"o": user["org_id"]})).scalar()
+                    if proj:
+                        await session.execute(text("INSERT INTO collab_messages(project_id, org_id, author_id, channel, body) VALUES (:p,:o,:u,'general',:bd)"),
+                                              {"p": proj, "o": user["org_id"], "u": user_id, "bd": f"▶️ Back at work — {actor_name} resumed after a {mins} min break."})
+                        break_chat_project_id = str(proj)
             elif action == "end":
                 await _close(session, open_seg, now, "logout")
         if action != "today":
@@ -278,11 +324,14 @@ async def perform(session: AsyncSession, *, user_id: str, action: str, device_id
         day_kind = "leave" if on_leave else ("half_day_leave" if (leave and leave.get("half_day")) else (cal["kind"] if cal else ("scheduled" if scheduled else "weekly_off")))
         result = await _recompute(session, user, pol, workday, now, scheduled=scheduled, day_kind=day_kind)
         if action not in ("today", "heartbeat"):
-            await audit(session, org_id=user["org_id"], actor_id=user_id, action=f"attendance.{action}", entity_type="attendance_day",
+            await audit(session, org_id=user["org_id"], actor_id=acting_admin_id or user_id, action=f"attendance.{action}", entity_type="attendance_day",
                         entity_id=f"{user_id}:{workday}",
                         after={"state": result["state"], "net_seconds": result["net_seconds"], "break_type": break_type, "break_reason": clean_reason} if action == "break_start" else {"state": result["state"], "net_seconds": result["net_seconds"]},
                         reason=clean_reason if action == "break_start" else None,
-                        source=f"device:{device_id}")
+                        source=("admin_override" if acting_admin_id else f"device:{device_id}"))
+            if acting_admin_id:
+                await session.execute(text("INSERT INTO notifications(recipient_id,event,dedupe_key,payload) VALUES (:r,'attendance.admin_action',:k,CAST(:p AS jsonb)) ON CONFLICT DO NOTHING"),
+                                      dict(r=user_id, k=f"att:admin:{user_id}:{now.isoformat()}", p=json.dumps({"action": action, "by": acting_admin_id, "title": "An administrator updated your timer", "message": f"Your timer was changed by an administrator ({action.replace('_', ' ')})."})))
         if action not in ("today","heartbeat"):
             await session.execute(text("INSERT INTO idempotency_keys(user_id,key,request_hash,status_code,response) VALUES (:u,:k,:h,200,CAST(:r AS jsonb))"),
                                   dict(u=user_id, k=idem_key, h=h, r=json.dumps(result)))
@@ -313,6 +362,11 @@ async def perform(session: AsyncSession, *, user_id: str, action: str, device_id
                 },
             )
             await publish_org_event(org_id_broadcast, "notification.created", {"event": "attendance.break_started", "user_name": actor_name, "reason": clean_reason})
+        if resume_notified:
+            await publish_org_event(org_id_broadcast, "attendance.break_ended", {"user_id": str(user_id), "user_name": actor_name, "break_duration_seconds": break_duration, "long_break": long_break})
+            await publish_org_event(org_id_broadcast, "notification.created", {"event": "attendance.break_ended", "user_name": actor_name})
+        if acting_admin_id:
+            await publish_org_event(org_id_broadcast, "notification.created", {"event": "attendance.admin_action", "user_name": actor_name})
         if break_chat_project_id:
             await publish_org_event(
                 org_id_broadcast,

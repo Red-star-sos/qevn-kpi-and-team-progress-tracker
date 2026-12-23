@@ -687,6 +687,25 @@ CREATE TABLE IF NOT EXISTS rag_index_jobs (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 
+-- ───────── 009_auth_otp_and_sessions: Legacy/GitHub OTP verification codes ─────────
+CREATE TABLE IF NOT EXISTS auth_otp_codes (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  org_id uuid REFERENCES organizations ON DELETE CASCADE,
+  email text NOT NULL,
+  github_username text,
+  purpose text NOT NULL CHECK (purpose IN ('github_signup','github_login','google_login','email_otp')),
+  code_hash text NOT NULL,
+  salt text NOT NULL,
+  attempts int NOT NULL DEFAULT 0,
+  max_attempts int NOT NULL DEFAULT 5,
+  payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+  expires_at timestamptz NOT NULL,
+  consumed_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE INDEX IF NOT EXISTS auth_otp_codes_lookup_ix
+  ON auth_otp_codes (lower(email), purpose, created_at DESC);
+
 -- ───────── Better Auth tables (users, sessions, OAuth accounts, 5m hashed OTPs, RS256 JWKS) ─────────
 CREATE TABLE IF NOT EXISTS "ba_user" (
   "id" text PRIMARY KEY NOT NULL,
@@ -747,3 +766,108 @@ CREATE TABLE IF NOT EXISTS "ba_jwks" (
   "alg" text,
   "crv" text
 );
+
+-- ===== 011_passcodes_and_roles =====
+-- 011: registration passcodes (hashed, per org/role) and canonical developer/intern roles.
+-- Passcode rows themselves are seeded lazily by the API (scrypt hashing cannot be done in SQL).
+CREATE TABLE IF NOT EXISTS role_passcodes (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  org_id uuid NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  role_key text NOT NULL CHECK (role_key IN ('admin','developer','intern')),
+  passcode_hash text NOT NULL,
+  is_active boolean NOT NULL DEFAULT true,
+  single_use boolean NOT NULL DEFAULT false,
+  uses_count integer NOT NULL DEFAULT 0,
+  last_used_at timestamptz,
+  rotated_at timestamptz,
+  updated_by uuid REFERENCES users(id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (org_id, role_key)
+);
+
+-- developer / intern roles for every existing org (idempotent)
+INSERT INTO roles(org_id, key, name, description, is_system, is_super_admin)
+SELECT o.id, 'developer', 'Developer', 'Developer (team member)', true, false
+FROM organizations o
+WHERE NOT EXISTS (SELECT 1 FROM roles r WHERE r.org_id = o.id AND r.key = 'developer');
+INSERT INTO roles(org_id, key, name, description, is_system, is_super_admin)
+SELECT o.id, 'intern', 'Intern', 'Intern', true, false
+FROM organizations o
+WHERE NOT EXISTS (SELECT 1 FROM roles r WHERE r.org_id = o.id AND r.key = 'intern');
+
+WITH perms(role_key, module, action, scope) AS (VALUES
+  ('developer','tasks','view','self'),('developer','tasks','create','self'),('developer','tasks','edit','self'),('developer','tasks','view','assigned'),
+  ('developer','goals','view','self'),('developer','goals','edit','self'),
+  ('developer','cycles','view','self'),
+  ('developer','attendance','view','self'),('developer','attendance','create','self'),('developer','attendance','edit','self'),
+  ('developer','reports','view','self'),('developer','reports','export','self'),
+  ('intern','tasks','view','self'),('intern','tasks','edit','self'),('intern','tasks','view','assigned'),
+  ('intern','goals','view','self'),('intern','goals','edit','self'),
+  ('intern','cycles','view','self'),
+  ('intern','attendance','view','self'),('intern','attendance','create','self'),('intern','attendance','edit','self'),
+  ('intern','reports','view','self'))
+INSERT INTO role_permissions(role_id, module, action, scope)
+SELECT r.id, p.module, p.action, p.scope FROM roles r JOIN perms p ON p.role_key = r.key
+WHERE r.key IN ('developer','intern')
+ON CONFLICT DO NOTHING;
+
+-- ===== 012_attendance_schedule_and_overrides =====
+-- 012: configured working hours (default 10:00-18:00), admin break notifications, per-user schedule overrides.
+ALTER TABLE attendance_policies ADD COLUMN IF NOT EXISTS work_start_time time NOT NULL DEFAULT '10:00:00';
+ALTER TABLE attendance_policies ADD COLUMN IF NOT EXISTS work_end_time time NOT NULL DEFAULT '18:00:00';
+ALTER TABLE attendance_policies ADD COLUMN IF NOT EXISTS notify_admin_on_break boolean NOT NULL DEFAULT true;
+
+CREATE TABLE IF NOT EXISTS user_attendance_schedules (
+  user_id uuid PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  org_id uuid NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  work_start_time time NOT NULL DEFAULT '10:00:00',
+  work_end_time time NOT NULL DEFAULT '18:00:00',
+  target_seconds integer NOT NULL DEFAULT 21600 CHECK (target_seconds BETWEEN 1800 AND 57600),
+  workdays smallint[] NOT NULL DEFAULT '{1,2,3,4,5}',
+  updated_by uuid REFERENCES users(id),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CHECK (work_end_time > work_start_time)
+);
+CREATE INDEX IF NOT EXISTS user_attendance_schedules_org_ix ON user_attendance_schedules (org_id);
+
+-- 013: CSV/PDF report uploads (staged rows + analytics) and tenant-scoped export jobs.
+CREATE TABLE IF NOT EXISTS report_uploads (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  org_id uuid NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  uploaded_by uuid NOT NULL REFERENCES users(id),
+  filename text NOT NULL,
+  file_type text NOT NULL CHECK (file_type IN ('csv','pdf')),
+  mime_type text NOT NULL,
+  size_bytes bigint NOT NULL,
+  storage_key text NOT NULL,
+  sha256 text NOT NULL,
+  status text NOT NULL CHECK (status IN ('previewed','processing','completed','failed')),
+  schema_summary jsonb NOT NULL DEFAULT '{}',
+  validation_errors jsonb NOT NULL DEFAULT '[]',
+  duplicate_rows integer NOT NULL DEFAULT 0,
+  row_count integer NOT NULL DEFAULT 0,
+  extracted_text text,
+  analytics_summary jsonb NOT NULL DEFAULT '{}',
+  ocr_used boolean NOT NULL DEFAULT false,
+  error_message text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  confirmed_at timestamptz
+);
+CREATE INDEX IF NOT EXISTS report_uploads_org_idx ON report_uploads (org_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS report_upload_rows (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  upload_id uuid NOT NULL REFERENCES report_uploads(id) ON DELETE CASCADE,
+  org_id uuid NOT NULL,
+  row_index integer NOT NULL,
+  row_hash text NOT NULL,
+  data jsonb NOT NULL,
+  is_duplicate boolean NOT NULL DEFAULT false,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS report_upload_rows_idx ON report_upload_rows (upload_id, row_index);
+CREATE INDEX IF NOT EXISTS report_upload_rows_hash_idx ON report_upload_rows (upload_id, row_hash);
+CREATE INDEX IF NOT EXISTS report_upload_rows_org_idx ON report_upload_rows (org_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS report_upload_rows_orghash_idx ON report_upload_rows (org_id, row_hash);
+ALTER TABLE export_jobs ADD COLUMN IF NOT EXISTS org_id uuid REFERENCES organizations(id) ON DELETE CASCADE;
+UPDATE export_jobs j SET org_id = u.org_id FROM users u WHERE u.id = j.requested_by AND j.org_id IS NULL;
+CREATE INDEX IF NOT EXISTS export_jobs_org_idx ON export_jobs (org_id, created_at DESC);
